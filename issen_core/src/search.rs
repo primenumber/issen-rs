@@ -1,13 +1,13 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::last_cache::*;
-use crate::engine::midgame::*;
-use crate::engine::table::*;
-use crate::engine::think::*;
+use crate::bits::*;
+use crate::board::*;
+use crate::eval::*;
+use crate::hand::*;
+use crate::last_cache::*;
+use crate::midgame::*;
+use crate::table::*;
+use crate::think::*;
 use anyhow::Result;
 use arrayvec::ArrayVec;
 use crc64::Crc64;

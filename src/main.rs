@@ -1,27 +1,24 @@
-#![feature(portable_simd)]
-#![feature(test)]
+#![cfg_attr(test, feature(test))]
 mod book;
 mod compression;
-mod engine;
 mod play;
 mod record;
 mod remote;
 mod serializer;
-mod setup;
 mod sparse_mat;
 mod train;
 
 use crate::book::*;
 use crate::compression::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::search::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::serializer::*;
-use crate::setup::*;
 use crate::train::*;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
+use issen_core::board::*;
+use issen_core::eval::*;
+use issen_core::search::*;
+use issen_core::setup::*;
 use reqwest::Client;
 use std::fs::File;
 use std::io::prelude::*;
@@ -203,8 +200,18 @@ fn ffo_benchmark(matches: &ArgMatches) {
     report_stats(&stats);
 }
 
+pub fn parse_board(matches: &ArgMatches) {
+    let s = matches.get_one::<String>("str").unwrap();
+
+    let data: Vec<&str> = s.split(' ').collect();
+    let player = u64::from_str_radix(data[0], 16).unwrap();
+    let opponent = u64::from_str_radix(data[1], 16).unwrap();
+    let board = Board { player, opponent };
+    println!("{}", board);
+}
+
 async fn send_query_impl(board: Board, client: &Client) -> i8 {
-    let data = engine::search::SolveRequest {
+    let data = issen_core::search::SolveRequest {
         board: board.to_base81(),
         alpha: -64,
         beta: 64,

@@ -1,4 +1,4 @@
-use crate::engine::board::*;
+use crate::board::*;
 
 pub trait Evaluator: Send + Sync {
     fn eval(&self, board: Board) -> i16;

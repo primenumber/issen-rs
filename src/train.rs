@@ -1,13 +1,14 @@
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::pattern_eval::*;
-use crate::engine::table::*;
-use crate::engine::think::*;
 use crate::record::*;
 use crate::sparse_mat::*;
 use clap::ArgMatches;
+use issen_core::bits::*;
+use issen_core::board::*;
+use issen_core::eval::*;
+use issen_core::hand::*;
+use issen_core::pattern_eval::*;
+use issen_core::table::*;
+use issen_core::think::*;
+use rand::prelude::*;
 use rayon::prelude::*;
 use std::cmp::min;
 use std::collections::HashSet;
@@ -16,7 +17,6 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::str;
 use std::sync::Arc;
-use rand::prelude::*;
 
 pub fn clean_record(matches: &ArgMatches) {
     let input_path = matches.get_one::<String>("INPUT").unwrap();

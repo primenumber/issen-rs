@@ -1,11 +1,12 @@
 extern crate test;
 use super::*;
+use crate::test_util::*;
 use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 use test::Bencher;
 
 fn load_stress_test_set() -> Vec<(Board, i8)> {
-    let name = "problem/stress_test_54_1k.b81r";
+    let name = workspace_path("problem/stress_test_54_1k.b81r");
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
     let mut dataset = Vec::new();
@@ -26,7 +27,7 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 
 #[bench]
 fn bench_eval(b: &mut Bencher) {
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
+    let evaluator = Arc::new(PatternLinearEvaluator::load(&workspace_path("table-220710")).unwrap());
     let dataset = load_stress_test_set();
 
     b.iter(|| {

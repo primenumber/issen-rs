@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::hand::*;
+use crate::bits::*;
+use crate::hand::*;
 use anyhow::Result;
-use clap::ArgMatches;
 #[cfg(target_feature = "neon")]
 use std::arch::aarch64::*;
 use std::cmp::min;
@@ -677,16 +676,6 @@ const fn stable_bits_8(board: Board, passed: bool, memo: &[Option<u64>]) -> u64 
         //memo[index] = Some(res);
     }
     res
-}
-
-pub fn parse_board(matches: &ArgMatches) {
-    let s = matches.get_one::<String>("str").unwrap();
-
-    let data: Vec<&str> = s.split(' ').collect();
-    let player = u64::from_str_radix(data[0], 16).unwrap();
-    let opponent = u64::from_str_radix(data[1], 16).unwrap();
-    let board = Board { player, opponent };
-    println!("{}", board);
 }
 
 const STABLE: [u64; 6561] = {

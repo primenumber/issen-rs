@@ -1,10 +1,10 @@
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::endgame::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::search::*;
-use crate::engine::table::*;
+use crate::bits::*;
+use crate::board::*;
+use crate::endgame::*;
+use crate::eval::*;
+use crate::hand::*;
+use crate::search::*;
+use crate::table::*;
 use dashmap::DashSet;
 use std::cmp::max;
 use std::sync::atomic::AtomicBool;

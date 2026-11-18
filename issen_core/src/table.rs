@@ -1,6 +1,6 @@
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::hand::*;
+use crate::bits::*;
+use crate::board::*;
+use crate::hand::*;
 use crc64::Crc64;
 use parking_lot::Mutex;
 use std::io::Write;

@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
+use crate::bits::*;
+use crate::board::*;
+use crate::eval::*;
 #[cfg(target_feature = "avx2")]
 use core::arch::x86_64::*;
 use std::fs::File;

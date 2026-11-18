@@ -1,7 +1,7 @@
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::table::*;
+use crate::board::*;
+use crate::eval::*;
+use crate::hand::*;
+use crate::table::*;
 use std::cmp::max;
 use std::sync::Arc;
 use std::thread;

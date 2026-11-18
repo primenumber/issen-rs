@@ -1,11 +1,11 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::search::*;
-use crate::engine::table::*;
+use crate::bits::*;
+use crate::board::*;
+use crate::eval::*;
+use crate::hand::*;
+use crate::search::*;
+use crate::table::*;
 use arrayvec::ArrayVec;
 use crc64::Crc64;
 use std::cmp::max;
