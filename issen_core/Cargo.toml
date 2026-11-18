@@ -3,6 +3,7 @@ edition = '2024'
 name = "issen_core"
 version = "0.2.0"
 authors = ["prime <prime@kmc.gr.jp>"]
+license = "GPL-3.0-only"
 
 [dependencies]
 yaml-rust = "0.4"
