@@ -429,16 +429,18 @@ impl Parameters {
 
 // not configuable
 const INDICES_VECTORIZER_VECTOR_ELEMENTS: usize = 16;
-const INDICES_VECTORIZER_VECTOR_COUNT: usize = 3;
-const INDICES_VECTORIZER_LEN: usize = INDICES_VECTORIZER_VECTOR_COUNT * INDICES_VECTORIZER_VECTOR_ELEMENTS;
 
-struct IndicesVectorizer<const W: usize> {
+// N: パターンの対称形のインデックスを入れる u16x16 の本数（対称形の数を 16 ずつに切り上げたもの）
+struct IndicesVectorizer<const W: usize, const N: usize> {
     indices: Vec<u16>,
 }
 
-impl<const W: usize> IndicesVectorizer<W> {
+impl<const W: usize, const N: usize> IndicesVectorizer<W, N> {
+    const LEN: usize = N * INDICES_VECTORIZER_VECTOR_ELEMENTS;
+
     // cell_orders: パターンの対称形ごとの、インデックスの各桁に対応するマス（Parameters::cell_orders）
     fn new(cell_orders: &[Vec<u64>]) -> Self {
+        assert!(cell_orders.len() <= Self::LEN);
         let chunk_count = (64 + W - 1) / W;
         let mut indices = Vec::new();
         for chunk_idx in 0..chunk_count {
@@ -456,7 +458,7 @@ impl<const W: usize> IndicesVectorizer<W> {
                     }
                     indices.push(index as u16);
                 }
-                while indices.len() % INDICES_VECTORIZER_VECTOR_ELEMENTS != 0 {
+                while indices.len() % Self::LEN != 0 {
                     indices.push(0);
                 }
             }
@@ -464,15 +466,16 @@ impl<const W: usize> IndicesVectorizer<W> {
         Self { indices }
     }
 
-    fn feature_indices(&self, board: Board) -> [u16x16; INDICES_VECTORIZER_VECTOR_COUNT] {
-        let mut indices = [Simd::splat(0); INDICES_VECTORIZER_VECTOR_COUNT];
+    #[inline]
+    fn feature_indices(&self, board: Board) -> [u16x16; N] {
+        let mut indices = [Simd::splat(0); N];
         let mask: u64 = (1 << W) - 1;
         let chunk_count = (64 + W - 1) / W;
         for chunk_idx in 0..chunk_count {
             let pidx = ((board.player >> (chunk_idx * W)) & mask) as usize;
             let oidx = ((board.opponent >> (chunk_idx * W)) & mask) as usize;
-            let offset_base_p = INDICES_VECTORIZER_LEN * (pidx + (1 << W) * chunk_idx);
-            let offset_base_o = INDICES_VECTORIZER_LEN * (oidx + (1 << W) * chunk_idx);
+            let offset_base_p = Self::LEN * (pidx + (1 << W) * chunk_idx);
+            let offset_base_o = Self::LEN * (oidx + (1 << W) * chunk_idx);
             for (vidx, idx) in indices.iter_mut().enumerate() {
                 let vp = Simd::from_slice(unsafe {
                     self.indices
@@ -489,11 +492,12 @@ impl<const W: usize> IndicesVectorizer<W> {
     }
 
     // マス `pos` だけに石がある場合の feature_indices の手番側の寄与
-    fn square_indices(&self, pos: usize) -> [u16x16; INDICES_VECTORIZER_VECTOR_COUNT] {
+    #[inline]
+    fn square_indices(&self, pos: usize) -> [u16x16; N] {
         let chunk_idx = pos / W;
         let bits = 1usize << (pos % W);
-        let offset_base = INDICES_VECTORIZER_LEN * (bits + (1 << W) * chunk_idx);
-        let mut indices = [Simd::splat(0); INDICES_VECTORIZER_VECTOR_COUNT];
+        let offset_base = Self::LEN * (bits + (1 << W) * chunk_idx);
+        let mut indices = [Simd::splat(0); N];
         for (vidx, idx) in indices.iter_mut().enumerate() {
             *idx = Simd::from_slice(unsafe {
                 self.indices
@@ -507,12 +511,6 @@ impl<const W: usize> IndicesVectorizer<W> {
 // configuable
 const INDICES_VECTORIZER_PACK_SIZE: usize = 8;
 
-pub struct PatternLinearEvaluator {
-    stones_range: RangeInclusive<i8>,
-    params: Vec<Parameters>,
-    vectorizer: IndicesVectorizer<INDICES_VECTORIZER_PACK_SIZE>,
-}
-
 fn pow3(x: i8) -> usize {
     if x == 0 {
         1
@@ -525,99 +523,84 @@ const SCALE: i16 = 256;
 const EVAL_SCORE_MAX: i16 = BOARD_SIZE as i16 * SCALE;
 const EVAL_SCORE_MIN: i16 = -EVAL_SCORE_MAX;
 
-impl PatternLinearEvaluator {
-    pub fn load(path: &Path) -> Option<Self> {
-        let folded = FoldedEvaluator::load(path)?;
-        Some(Self::from_folded(&folded))
-    }
+fn smooth_val(raw_score: i32) -> i16 {
+    let scale32 = SCALE as i32;
+    (if raw_score > 63 * scale32 {
+        (BOARD_SIZE as i32) * scale32 - scale32 * scale32 / (raw_score - 62 * scale32)
+    } else if raw_score < -63 * scale32 {
+        -(BOARD_SIZE as i32) * scale32 - scale32 * scale32 / (raw_score + 62 * scale32)
+    } else {
+        raw_score
+    }) as i16
+}
 
-    fn from_folded(folded: &FoldedEvaluator) -> Self {
-        let params: Vec<_> = folded
-            .weights
-            .iter()
-            .enumerate()
-            .map(|(i, table)| {
-                let mut param = Parameters::new(table).unwrap();
-                param.fold_parity(i as i8 + folded.config.stones_range.start());
-                param
-            })
-            .collect();
+// パターンの対称形を u16x16 N 本に入れて評価する評価関数
+struct PatternEvaluator<const N: usize> {
+    stones_range: RangeInclusive<i8>,
+    params: Vec<Parameters>,
+    vectorizer: IndicesVectorizer<INDICES_VECTORIZER_PACK_SIZE, N>,
+}
 
+impl<const N: usize> PatternEvaluator<N> {
+    fn new(stones_range: RangeInclusive<i8>, params: Vec<Parameters>) -> Self {
         let cell_orders = &params.first().unwrap().cell_orders;
         // インデックスの計算は全ステージで共通なので、マスの順も全ステージで同じでなければならない
         assert!(params.iter().all(|param| param.cell_orders == *cell_orders));
-        let vectorizer = IndicesVectorizer::<INDICES_VECTORIZER_PACK_SIZE>::new(cell_orders);
-
+        assert!(params
+            .iter()
+            .all(|param| param.offsets.len() == N * INDICES_VECTORIZER_VECTOR_ELEMENTS));
+        let vectorizer = IndicesVectorizer::new(cell_orders);
         Self {
-            stones_range: folded.config.stones_range.clone(),
+            stones_range,
             params,
             vectorizer,
         }
     }
 
-    fn smooth_val(raw_score: i32) -> i16 {
-        let scale32 = SCALE as i32;
-        (if raw_score > 63 * scale32 {
-            (BOARD_SIZE as i32) * scale32 - scale32 * scale32 / (raw_score - 62 * scale32)
-        } else if raw_score < -63 * scale32 {
-            -(BOARD_SIZE as i32) * scale32 - scale32 * scale32 / (raw_score + 62 * scale32)
-        } else {
-            raw_score
-        }) as i16
-    }
-
     #[cfg(target_feature = "avx2")]
-    fn lookup_patterns(&self, param: &Parameters, vidx: [u16x16; 3]) -> i32 {
+    #[inline]
+    fn lookup_patterns(param: &Parameters, vidx: [u16x16; N]) -> i32 {
+        // u16x16 を 32 ビットの 8 要素ずつ（要素 0-7 と 8-15）に広げる
+        #[inline]
+        fn unpack_idx(idx: __m256i) -> (__m256i, __m256i) {
+            const MM_PERM_ACBD: i32 = 0b11011000;
+            unsafe {
+                let permed = _mm256_permute4x64_epi64(idx, MM_PERM_ACBD);
+                let lo = _mm256_unpacklo_epi16(permed, _mm256_setzero_si256());
+                let hi = _mm256_unpackhi_epi16(permed, _mm256_setzero_si256());
+                (lo, hi)
+            }
+        }
+        #[inline]
+        fn gather_weight(param: &Parameters, idx: __m256i, start: usize) -> __m256i {
+            unsafe {
+                let offset = _mm256_add_epi32(
+                    idx,
+                    _mm256_loadu_si256(param.offsets.get_unchecked(start) as *const u32 as *const __m256i),
+                );
+                _mm256_i32gather_epi32(param.pattern_weights.as_ptr() as *const i32, offset, 2)
+            }
+        }
         unsafe {
-            fn unpack_idx(idx: __m256i) -> (__m256i, __m256i) {
-                const MM_PERM_ACBD: i32 = 0b11011000;
-                unsafe {
-                    let permed = _mm256_permute4x64_epi64(idx, MM_PERM_ACBD);
-                    let lo = _mm256_unpacklo_epi16(permed, _mm256_setzero_si256());
-                    let hi = _mm256_unpackhi_epi16(permed, _mm256_setzero_si256());
-                    (lo, hi)
-                }
+            // 重みは 16 ビットで足し合わせる（wrap する）
+            let mut sum = _mm256_setzero_si256();
+            for (i, idx) in vidx.iter().enumerate() {
+                let (lo, hi) = unpack_idx((*idx).into());
+                let w_lo = gather_weight(param, lo, 16 * i);
+                let w_hi = gather_weight(param, hi, 16 * i + 8);
+                sum = _mm256_add_epi16(
+                    sum,
+                    _mm256_blend_epi16(w_lo, _mm256_slli_epi32(w_hi, 16), 0b10101010),
+                );
             }
-            let (idxh0, idxh1) = unpack_idx((*vidx.get_unchecked(0)).into());
-            let (idxh2, idxh3) = unpack_idx((*vidx.get_unchecked(1)).into());
-            let (idxh4, idxh5) = unpack_idx((*vidx.get_unchecked(2)).into());
-            fn gather_weight(param: &Parameters, idx: __m256i, start: usize) -> __m256i {
-                unsafe {
-                    let offset = _mm256_add_epi32(
-                        idx,
-                        _mm256_loadu_si256(param.offsets.get_unchecked(start) as *const u32 as *const __m256i),
-                    );
-                    _mm256_i32gather_epi32(param.pattern_weights.as_ptr() as *const i32, offset, 2)
-                }
-            }
-            let vw0 = gather_weight(param, idxh0, 0);
-            let vw1 = gather_weight(param, idxh1, 8);
-            let vw2 = gather_weight(param, idxh2, 16);
-            let vw3 = gather_weight(param, idxh3, 24);
-            let vw4 = gather_weight(param, idxh4, 32);
-            let vw5 = gather_weight(param, idxh5, 40);
-            unsafe fn vector_sum(
-                v0: __m256i,
-                v1: __m256i,
-                v2: __m256i,
-                v3: __m256i,
-                v4: __m256i,
-                v5: __m256i,
-            ) -> u16x16 {
-                unsafe {
-                    let sum0 = _mm256_blend_epi16(v0, _mm256_slli_epi32(v1, 16), 0b10101010);
-                    let sum1 = _mm256_blend_epi16(v2, _mm256_slli_epi32(v3, 16), 0b10101010);
-                    let sum2 = _mm256_blend_epi16(v4, _mm256_slli_epi32(v5, 16), 0b10101010);
-                    _mm256_add_epi16(_mm256_add_epi16(sum0, sum1), sum2).into()
-                }
-            }
-            vector_sum(vw0, vw1, vw2, vw3, vw4, vw5).reduce_sum() as i16 as i32
+            u16x16::from(sum).reduce_sum() as i16 as i32
         }
     }
 
     #[cfg(not(target_feature = "avx2"))]
-    fn lookup_patterns(&self, param: &Parameters, vidx: [u16x16; 3]) -> i32 {
-        let mut sum = 0i32;
+    #[inline]
+    fn lookup_patterns(param: &Parameters, vidx: [u16x16; N]) -> i32 {
+        let mut sum = 0i16;
         for (i, idx_vec) in vidx.iter().enumerate() {
             for (j, idx) in idx_vec.as_array().iter().enumerate() {
                 unsafe {
@@ -625,20 +608,22 @@ impl PatternLinearEvaluator {
                         + *param
                             .offsets
                             .get_unchecked(i * INDICES_VECTORIZER_VECTOR_ELEMENTS + j);
-                    sum += *param.pattern_weights.get_unchecked(offset as usize) as i32;
+                    sum = sum.wrapping_add(*param.pattern_weights.get_unchecked(offset as usize));
                 }
             }
         }
-        sum
+        sum as i32
     }
 
-    fn eval_impl(&self, board: Board, mobility: u64) -> i32 {
+    #[inline]
+    fn eval_impl(&self, board: Board, mobility: u64) -> i16 {
         let vidx = self.vectorizer.feature_indices(board);
-        self.eval_from_indices(board, mobility, vidx)
+        smooth_val(self.eval_from_indices(board, mobility, vidx))
     }
 
     // vidx: board の feature_indices
-    fn eval_from_indices(&self, board: Board, mobility: u64, vidx: [u16x16; INDICES_VECTORIZER_VECTOR_COUNT]) -> i32 {
+    #[inline]
+    fn eval_from_indices(&self, board: Board, mobility: u64, vidx: [u16x16; N]) -> i32 {
         let rem: usize = popcnt(board.empty()) as usize;
         let stones = (BOARD_SIZE - rem)
             .max(*self.stones_range.start() as usize)
@@ -656,37 +641,15 @@ impl PatternLinearEvaluator {
         let mut score = score as i32;
 
         // pattern-based scores
-        score += self.lookup_patterns(param, vidx);
+        score += Self::lookup_patterns(param, vidx);
         score
-    }
-
-    fn score_scale() -> i16 {
-        SCALE
-    }
-
-    fn score_min() -> i16 {
-        EVAL_SCORE_MIN
-    }
-
-    fn score_max() -> i16 {
-        EVAL_SCORE_MAX
-    }
-}
-
-impl Evaluator for PatternLinearEvaluator {
-    fn eval(&self, board: Board) -> i16 {
-        Self::smooth_val(self.eval_impl(board, board.mobility_bits()))
-    }
-
-    fn eval_with_mobility(&self, board: Board, mobility: u64) -> i16 {
-        debug_assert_eq!(mobility, board.mobility_bits());
-        Self::smooth_val(self.eval_impl(board, mobility))
     }
 
     // 子局面のパターンのインデックスを、親局面からの差分で求める。
     // インデックスは各マスの寄与の和（手番側の石は1倍、相手の石は2倍）なので、
     // 手番を入れ替えた親局面のインデックスに、置いた石と返した石の寄与（相手の石として2倍、
     // 返した石は元の1倍を引いて差し引き1倍）を足せばよい
+    #[inline]
     fn eval_children(&self, board: Board, children: &[(Board, u64)], scores: &mut [i16]) {
         let base = self.vectorizer.feature_indices(board.pass_unchecked());
         for (score, &(child, mobility)) in scores.iter_mut().zip(children.iter()) {
@@ -711,8 +674,91 @@ impl Evaluator for PatternLinearEvaluator {
                     *idx += v;
                 }
             }
-            *score = Self::smooth_val(self.eval_from_indices(child, mobility, vidx));
+            *score = smooth_val(self.eval_from_indices(child, mobility, vidx));
         }
+    }
+}
+
+// パターンの対称形の数で、u16x16 の本数を選ぶ
+enum PatternEvaluatorKind {
+    One(PatternEvaluator<1>),
+    Two(PatternEvaluator<2>),
+    Three(PatternEvaluator<3>),
+}
+
+/// パターンの線形和による評価関数。
+/// パターンの対称形が 16 個以下なら u16x16 1本、32 個以下なら 2本、48 個以下なら 3本で評価する
+pub struct PatternLinearEvaluator {
+    kind: PatternEvaluatorKind,
+}
+
+// パターンの数ごとの実装に振り分ける。分岐は毎回同じ向きなので予測が当たる
+macro_rules! dispatch {
+    ($self:expr, $e:ident => $body:expr) => {
+        match &$self.kind {
+            PatternEvaluatorKind::One($e) => $body,
+            PatternEvaluatorKind::Two($e) => $body,
+            PatternEvaluatorKind::Three($e) => $body,
+        }
+    };
+}
+
+impl PatternLinearEvaluator {
+    pub fn load(path: &Path) -> Option<Self> {
+        let folded = FoldedEvaluator::load(path)?;
+        Some(Self::from_folded(&folded))
+    }
+
+    fn from_folded(folded: &FoldedEvaluator) -> Self {
+        let params: Vec<_> = folded
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(i, table)| {
+                let mut param = Parameters::new(table).unwrap();
+                param.fold_parity(i as i8 + folded.config.stones_range.start());
+                param
+            })
+            .collect();
+        let stones_range = folded.config.stones_range.clone();
+        let vector_count = params.first().unwrap().offsets.len() / INDICES_VECTORIZER_VECTOR_ELEMENTS;
+        let kind = match vector_count {
+            1 => PatternEvaluatorKind::One(PatternEvaluator::new(stones_range, params)),
+            2 => PatternEvaluatorKind::Two(PatternEvaluator::new(stones_range, params)),
+            3 => PatternEvaluatorKind::Three(PatternEvaluator::new(stones_range, params)),
+            _ => panic!(
+                "too many pattern instances: {}",
+                vector_count * INDICES_VECTORIZER_VECTOR_ELEMENTS
+            ),
+        };
+        Self { kind }
+    }
+
+    fn score_scale() -> i16 {
+        SCALE
+    }
+
+    fn score_min() -> i16 {
+        EVAL_SCORE_MIN
+    }
+
+    fn score_max() -> i16 {
+        EVAL_SCORE_MAX
+    }
+}
+
+impl Evaluator for PatternLinearEvaluator {
+    fn eval(&self, board: Board) -> i16 {
+        dispatch!(self, e => e.eval_impl(board, board.mobility_bits()))
+    }
+
+    fn eval_with_mobility(&self, board: Board, mobility: u64) -> i16 {
+        debug_assert_eq!(mobility, board.mobility_bits());
+        dispatch!(self, e => e.eval_impl(board, mobility))
+    }
+
+    fn eval_children(&self, board: Board, children: &[(Board, u64)], scores: &mut [i16]) {
+        dispatch!(self, e => e.eval_children(board, children, scores))
     }
 
     fn score_scale(&self) -> i16 {
@@ -735,7 +781,7 @@ mod tests {
     #[test]
     fn test_smooth() {
         for raw in -60000..=60000 {
-            let smoothed = PatternLinearEvaluator::smooth_val(raw);
+            let smoothed = smooth_val(raw);
             assert!(smoothed > PatternLinearEvaluator::score_min());
             assert!(smoothed < PatternLinearEvaluator::score_max());
         }

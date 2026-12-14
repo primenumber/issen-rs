@@ -71,7 +71,7 @@ fn reference_eval(folded: &FoldedEvaluator, board: Board) -> i16 {
             pattern_score += pattern.weights[index] as i32;
         }
     }
-    PatternLinearEvaluator::smooth_val(score as i32 + pattern_score)
+    smooth_val(score as i32 + pattern_score)
 }
 
 // 盤面の列: ストレステストの局面と、それらから決まった手順で打ち進めた局面（序盤から終盤まで）
