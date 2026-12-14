@@ -152,13 +152,13 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 
 #[bench]
 fn bench_move_ordering(b: &mut Bencher) {
-    let solve_obj = setup_for_test();
+    // SolveObj の複製はスレッドごとの置換表を作り直すので重い。並べ替えだけを測るよう、複製せずに使い回す
+    let mut obj = setup_for_test();
     let dataset = load_stress_test_set();
 
     b.iter(|| {
         let mut sum = 0;
         for &(board, _desired) in dataset.iter() {
-            let mut obj = solve_obj.clone();
             let nexts = move_ordering_impl(&mut obj, board, None);
             sum += nexts.len();
         }
