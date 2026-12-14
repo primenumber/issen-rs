@@ -14,7 +14,7 @@ fn test_lookup_result() {
         lower: -24,
         upper: 16,
         generation: 3,
-        best: Some(Hand::Play(0)),
+        best: Some(Hand::Play(0)).into(),
     };
     // [alpha, beta] is contained in [lower, upper]
     {
@@ -23,7 +23,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, -12);
         assert_eq!(beta, 4);
@@ -35,7 +35,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, res_cache.lower);
         assert_eq!(beta, res_cache.upper);
@@ -47,7 +47,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, res_cache.lower);
         assert_eq!(beta, 8);
@@ -59,7 +59,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, -6);
         assert_eq!(beta, res_cache.upper);
@@ -119,7 +119,7 @@ fn test_lookup_result() {
             lower: 16,
             upper: 16,
             generation: 3,
-            best: Some(Hand::Play(0)),
+            best: Some(Hand::Play(0)).into(),
         };
         let mut alpha = -38;
         let mut beta = 30;

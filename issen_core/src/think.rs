@@ -221,12 +221,12 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 match self.cache.get(board) {
                     Some(entry) => {
                         if entry.depth >= depth {
-                            (entry.lower, entry.upper, entry.best)
+                            (entry.lower, entry.upper, entry.best.unpack())
                         } else {
                             (
                                 self.evaluator.score_min(),
                                 self.evaluator.score_max(),
-                                entry.best,
+                                entry.best.unpack(),
                             )
                         }
                     }
@@ -258,8 +258,8 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     lower: range.0,
                     upper: range.1,
                     generation: self.cache_generation,
-                    best: Some(best),
                     depth,
+                    best: Some(best).into(),
                 };
                 self.cache.update(entry);
             }

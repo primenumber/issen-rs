@@ -18,8 +18,8 @@ pub struct EvalCache {
     pub lower: i16,
     pub upper: i16,
     pub generation: u32,
-    pub best: Option<Hand>,
     pub depth: i32,
+    pub best: PackedHand,
 }
 
 impl Default for EvalCache {
@@ -32,8 +32,8 @@ impl Default for EvalCache {
             lower: 0,
             upper: 0,
             generation: 0,
-            best: None,
             depth: 0,
+            best: PackedHand::none(),
         }
     }
 }
@@ -78,7 +78,7 @@ pub struct ResCache {
     pub lower: i8,
     pub upper: i8,
     pub generation: u32,
-    pub best: Option<Hand>,
+    pub best: PackedHand,
 }
 
 impl Default for ResCache {
@@ -91,7 +91,7 @@ impl Default for ResCache {
             lower: 0,
             upper: 0,
             generation: 0,
-            best: None,
+            best: PackedHand::none(),
         }
     }
 }
@@ -219,7 +219,7 @@ pub fn make_record(
         lower: updated_range.0,
         upper: updated_range.1,
         generation,
-        best,
+        best: best.into(),
     }
 }
 

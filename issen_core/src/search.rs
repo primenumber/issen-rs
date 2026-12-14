@@ -200,7 +200,7 @@ pub enum CacheLookupResult {
 
 pub fn make_lookup_result(res_cache: Option<ResCache>, (alpha, beta): (&mut i8, &mut i8)) -> CacheLookupResult {
     let (lower, upper, old_best) = match res_cache {
-        Some(cache) => (cache.lower, cache.upper, cache.best),
+        Some(cache) => (cache.lower, cache.upper, cache.best.unpack()),
         None => (-(BOARD_SIZE as i8), BOARD_SIZE as i8, None),
     };
     let old_alpha = *alpha;

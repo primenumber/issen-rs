@@ -56,10 +56,10 @@ fn simplified_abdada_body<Eval: Evaluator>(
         if deffered.len() > 0 {
             if let Some(entry) = ctx.solve_obj.res_cache.get(board) {
                 if entry.lower >= beta {
-                    return Some((entry.lower, entry.best));
+                    return Some((entry.lower, entry.best.unpack()));
                 } else if entry.lower > res {
                     res = entry.lower;
-                    best = entry.best;
+                    best = entry.best.unpack();
                     alpha = max(alpha, res);
                 }
             }
