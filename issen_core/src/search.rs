@@ -15,7 +15,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::cmp::{max, min};
 use std::io::Write;
-use std::mem::swap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -283,21 +282,25 @@ fn calc_max_depth(rem: i8) -> i8 {
     max_depth
 }
 
+/// move_ordering_impl が返す手の最大数
+pub const MAX_NEXT_COUNT: usize = 32;
+
 pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
     _old_best: Option<Hand>,
-) -> Vec<(Hand, Board)> {
-    const MAX_NEXT_COUNT: usize = 32;
-    let mut nexts = ArrayVec::<_, MAX_NEXT_COUNT>::new();
+) -> ArrayVec<(Hand, Board), MAX_NEXT_COUNT> {
+    // 子局面とその着手可能位置
+    let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
+    let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
     for (next, pos) in board.next_iter() {
-        nexts.push((0, pos, next));
+        children.push((next, next.mobility_bits()));
+        hands.push(pos);
     }
 
     let rem = popcnt(board.empty());
     let max_depth = calc_max_depth(rem);
     let min_depth = (max_depth - 3).max(0);
-    let mut tmp = ArrayVec::<_, MAX_NEXT_COUNT>::new();
     // evaluator と eval_cache は pub なので、差し替えられていたら作り直す（ptr_eq は参照カウントに触れない）
     if !Arc::ptr_eq(&solve_obj.ordering_searcher.evaluator, &solve_obj.evaluator)
         || !Arc::ptr_eq(&solve_obj.ordering_searcher.cache, &solve_obj.eval_cache)
@@ -311,50 +314,73 @@ pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj.ordering_searcher.cache_generation = solve_obj.cache_generation;
     let score_min = solve_obj.evaluator.score_min();
     let score_max = solve_obj.evaluator.score_max();
+    let score_scale = solve_obj.evaluator.score_scale();
+    // 相手の着手可能数が多い手を後回しにする加点
+    let mut bonus = [0i16; MAX_NEXT_COUNT];
+    for (b, &(_, mobility)) in bonus.iter_mut().zip(children.iter()) {
+        let mobility_score = popcnt(mobility) as i16;
+        *b = if rem < 18 {
+            mobility_score * score_scale
+        } else if rem < 22 {
+            mobility_score * score_scale / 2
+        } else {
+            mobility_score * score_scale / 4
+        };
+    }
+    // 現在の手の順序（children の添字）。反復のたびにその深さの探索結果で並べ替える
+    let mut order: ArrayVec<u8, MAX_NEXT_COUNT> = (0..children.len() as u8).collect();
+    let mut scores = [0i16; MAX_NEXT_COUNT];
+    // 並べ替えのキー: 上位がスコア、下位 8 ビットが order での位置。
+    // 位置が一意なので、同じスコアの手は前の順序のまま並ぶ（安定ソートと同じ順序になる）
+    let mut keys = ArrayVec::<i32, MAX_NEXT_COUNT>::new();
     for think_depth in min_depth..=max_depth {
-        tmp.clear();
-        for &(_score, pos, next) in nexts.iter() {
-            let next_mobility = next.mobility_bits();
-            let mobility_score = popcnt(next_mobility) as i16;
-            let bonus = if rem < 18 {
-                mobility_score * solve_obj.evaluator.score_scale() * 1
-            } else if rem < 22 {
-                mobility_score * solve_obj.evaluator.score_scale() / 2
-            } else {
-                mobility_score * solve_obj.evaluator.score_scale() / 4
-            };
-            let score = if think_depth == 0 {
-                // 深さ 0 の探索は評価値そのもの。着手可能位置を計算し直さないよう評価器を直接呼ぶ
-                solve_obj.ordering_searcher.node_count += 1;
-                solve_obj.evaluator.eval_with_mobility(next, next_mobility)
-            } else {
-                solve_obj
+        if think_depth == 0 {
+            // 深さ 0 の探索は評価値そのもの。親局面からの差分でまとめて評価する
+            solve_obj.ordering_searcher.node_count += children.len();
+            solve_obj
+                .evaluator
+                .eval_children(board, &children, &mut scores[..children.len()]);
+        } else {
+            // 置換表の状態が変わるので、探索は前の反復で並べた順に行う
+            for &i in order.iter() {
+                scores[i as usize] = solve_obj
                     .ordering_searcher
                     .think(
-                        next,
+                        children[i as usize].0,
                         score_min,
                         score_max,
                         false,
                         think_depth as i32 * DEPTH_SCALE,
                     )
                     .unwrap()
-                    .0
-            };
-            tmp.push((score + bonus, pos, next));
+                    .0;
+            }
         }
-        tmp.sort_by(|a, b| a.0.cmp(&b.0));
-        swap(&mut nexts, &mut tmp);
+        keys.clear();
+        for (rank, &i) in order.iter().enumerate() {
+            let score = scores[i as usize] + bonus[i as usize];
+            keys.push(((score as i32) << 8) | rank as i32);
+        }
+        keys.sort_unstable();
+        let prev_order = order.clone();
+        for (o, &key) in order.iter_mut().zip(keys.iter()) {
+            *o = prev_order[(key & 0xff) as usize];
+        }
     }
-    if !nexts.is_empty() && solve_obj.params.reduce {
-        let score_min = nexts[0].0;
-        nexts
-            .into_iter()
-            .filter(|e| e.0 < score_min + 16 * solve_obj.evaluator.score_scale())
-            .map(|e| (e.1, e.2))
-            .collect()
-    } else {
-        nexts.into_iter().map(|e| (e.1, e.2)).collect()
+    let mut result: ArrayVec<(Hand, Board), MAX_NEXT_COUNT> = order
+        .iter()
+        .map(|&i| (hands[i as usize], children[i as usize].0))
+        .collect();
+    if !keys.is_empty() && solve_obj.params.reduce {
+        // 最善の手より評価値が大きく劣る手を探索しない
+        let threshold = (keys[0] >> 8) + 16 * score_scale as i32;
+        let count = keys
+            .iter()
+            .take_while(|&&key| (key >> 8) < threshold)
+            .count();
+        result.truncate(count);
     }
+    result
 }
 
 pub fn solve<Eval: Evaluator>(
