@@ -120,15 +120,17 @@ impl<Eval: Evaluator> Searcher<Eval> {
             } else {
                 0
             };
+            let next_mobility = next.mobility_bits();
+            let weighted_mobility = weighted_mobility_from_bits(next_mobility);
             let eval_score = if depth < use_eval_depth * DEPTH_SCALE {
                 0
             } else {
-                self.evaluator.eval(next)
+                self.evaluator.eval_with_mobility(next, next_mobility)
             };
             v.push((
                 next,
                 pos,
-                bonus + weighted_mobility(&next) as i16 * self.evaluator.score_scale() + eval_score as i16,
+                bonus + weighted_mobility as i16 * self.evaluator.score_scale() + eval_score as i16,
                 eval_score,
                 0,
             ));

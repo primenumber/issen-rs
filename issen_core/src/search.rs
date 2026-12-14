@@ -314,7 +314,8 @@ pub fn move_ordering_impl<Eval: Evaluator>(
     for think_depth in min_depth..=max_depth {
         tmp.clear();
         for &(_score, pos, next) in nexts.iter() {
-            let mobility_score = popcnt(next.mobility_bits()) as i16;
+            let next_mobility = next.mobility_bits();
+            let mobility_score = popcnt(next_mobility) as i16;
             let bonus = if rem < 18 {
                 mobility_score * solve_obj.evaluator.score_scale() * 1
             } else if rem < 22 {
@@ -322,17 +323,23 @@ pub fn move_ordering_impl<Eval: Evaluator>(
             } else {
                 mobility_score * solve_obj.evaluator.score_scale() / 4
             };
-            let score = solve_obj
-                .ordering_searcher
-                .think(
-                    next,
-                    score_min,
-                    score_max,
-                    false,
-                    think_depth as i32 * DEPTH_SCALE,
-                )
-                .unwrap()
-                .0;
+            let score = if think_depth == 0 {
+                // 深さ 0 の探索は評価値そのもの。着手可能位置を計算し直さないよう評価器を直接呼ぶ
+                solve_obj.ordering_searcher.node_count += 1;
+                solve_obj.evaluator.eval_with_mobility(next, next_mobility)
+            } else {
+                solve_obj
+                    .ordering_searcher
+                    .think(
+                        next,
+                        score_min,
+                        score_max,
+                        false,
+                        think_depth as i32 * DEPTH_SCALE,
+                    )
+                    .unwrap()
+                    .0
+            };
             tmp.push((score + bonus, pos, next));
         }
         tmp.sort_by(|a, b| a.0.cmp(&b.0));

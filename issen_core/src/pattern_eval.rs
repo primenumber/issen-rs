@@ -553,7 +553,7 @@ impl PatternLinearEvaluator {
         sum
     }
 
-    fn eval_impl(&self, board: Board) -> i32 {
+    fn eval_impl(&self, board: Board, mobility: u64) -> i32 {
         let rem: usize = popcnt(board.empty()) as usize;
         let stones = (BOARD_SIZE - rem)
             .max(*self.stones_range.start() as usize)
@@ -566,7 +566,7 @@ impl PatternLinearEvaluator {
         // Since parity_score s absorbed into constant_score, parity_score can be assumed to be 0
         // here.
         // score += param.parity_score;
-        score += param.p_mobility_score * popcnt(board.mobility_bits()) as i16;
+        score += param.p_mobility_score * popcnt(mobility) as i16;
         score += param.o_mobility_score * popcnt(board.pass_unchecked().mobility_bits()) as i16;
         let mut score = score as i32;
 
@@ -591,7 +591,12 @@ impl PatternLinearEvaluator {
 
 impl Evaluator for PatternLinearEvaluator {
     fn eval(&self, board: Board) -> i16 {
-        Self::smooth_val(self.eval_impl(board))
+        Self::smooth_val(self.eval_impl(board, board.mobility_bits()))
+    }
+
+    fn eval_with_mobility(&self, board: Board, mobility: u64) -> i16 {
+        debug_assert_eq!(mobility, board.mobility_bits());
+        Self::smooth_val(self.eval_impl(board, mobility))
     }
 
     fn score_scale(&self) -> i16 {
