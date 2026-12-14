@@ -36,7 +36,7 @@ eval_ordering_limit = 15
 # 子局面の評価値と相手の weighted mobility を足したもので手を並べ替える
 eval_mobility_ordering_limit = 13
 # 空きマスがこれ以上の局面は、共有置換表を使う
-res_cache_limit = 14
+res_cache_limit = 13
 # 空きマスがこれ以上の局面は、スレッドごとの置換表を使う
 local_res_cache_limit = 10
 stability_cut_limit = 8

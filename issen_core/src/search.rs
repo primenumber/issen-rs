@@ -68,7 +68,7 @@ impl Default for SearchParams {
             parallel_empties_limit: 16,
             eval_ordering_limit: 15,
             eval_mobility_ordering_limit: 13,
-            res_cache_limit: 14,
+            res_cache_limit: 13,
             local_res_cache_limit: 10,
             stability_cut_limit: 8,
             ffs_ordering_limit: 6,
