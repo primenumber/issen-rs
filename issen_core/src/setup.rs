@@ -1,29 +1,123 @@
+#[cfg(test)]
+mod test;
 use crate::pattern_eval::*;
 use crate::search::*;
 use crate::table::*;
-use std::path::Path;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// 置換表の大きさ
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableSize {
+    /// ロックを分けるバケットの数
+    pub buckets: usize,
+    /// バケットあたりのエントリ数
+    pub entries_per_bucket: usize,
+}
+
+/// 完全読みソルバーの設定。TOML ファイルから読める。
+/// 書かれていない項目にはデフォルトの値を使う。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SolverConfig {
+    /// 評価テーブルのディレクトリ（作業ディレクトリからの相対パス）
+    pub eval_table: PathBuf,
+    /// 探索スレッド数。指定しなければ論理 CPU 数
+    pub threads: Option<usize>,
+    /// 完全読みの共有置換表
+    pub res_cache: TableSize,
+    /// 評価値探索の共有置換表
+    pub eval_cache: TableSize,
+    /// スレッドごとの完全読みの置換表のエントリ数
+    pub local_res_cache_entries: usize,
+    pub search: SearchParams,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        SolverConfig {
+            eval_table: PathBuf::from("table-220710"),
+            threads: None,
+            res_cache: TableSize {
+                buckets: 2048,
+                entries_per_bucket: 16384,
+            },
+            eval_cache: TableSize {
+                buckets: 2048,
+                entries_per_bucket: 16384,
+            },
+            local_res_cache_entries: 65536,
+            search: SearchParams::default(),
+        }
+    }
+}
+
+impl SolverConfig {
+    /// TOML ファイルから読む
+    pub fn load(path: &Path) -> Result<SolverConfig> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("failed to parse {}", path.display()))
+    }
+
+    /// TOML の文字列から読む
+    pub fn parse(text: &str) -> Result<SolverConfig> {
+        let config: SolverConfig = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// TOML の文字列にする
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).unwrap()
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (name, size) in [
+            ("res_cache", &self.res_cache),
+            ("eval_cache", &self.eval_cache),
+        ] {
+            ensure!(
+                size.buckets > 0 && size.entries_per_bucket > 0,
+                "{name}: buckets and entries_per_bucket must be positive"
+            );
+        }
+        ensure!(
+            self.local_res_cache_entries > 0,
+            "local_res_cache_entries must be positive"
+        );
+        ensure!(self.threads != Some(0), "threads must be positive");
+        Ok(())
+    }
+}
 
 /// 作業ディレクトリ直下の `table-220710` を読み込んで、デフォルトの設定で `SolveObj` を作る
 pub fn setup_default() -> SolveObj<PatternLinearEvaluator> {
-    setup_with_table(Path::new("table-220710"))
+    setup_with_config(&SolverConfig::default())
 }
 
 /// 指定した評価テーブルのディレクトリを読み込んで、デフォルトの設定で `SolveObj` を作る
 pub fn setup_with_table(table_dir: &Path) -> SolveObj<PatternLinearEvaluator> {
-    let res_cache = Arc::new(ResCacheTable::new(2048, 16384));
-    let eval_cache = Arc::new(EvalCacheTable::new(2048, 16384));
-    let evaluator = Arc::new(PatternLinearEvaluator::load(table_dir).unwrap());
-    let search_params = SearchParams {
-        reduce: false,
-        parallel_depth_limit: 16,
-        parallel_empties_limit: 16,
-        eval_ordering_limit: 15,
-        res_cache_limit: 14,
-        local_res_cache_limit: 10,
-        stability_cut_limit: 8,
-        ffs_ordering_limit: 6,
-        static_ordering_limit: 5,
-    };
-    SolveObj::new(res_cache, eval_cache, evaluator, search_params, 0)
+    setup_with_config(&SolverConfig {
+        eval_table: table_dir.to_path_buf(),
+        ..SolverConfig::default()
+    })
+}
+
+/// 設定に従って `SolveObj` を作る（`threads` は探索を呼ぶ側で使う）
+pub fn setup_with_config(config: &SolverConfig) -> SolveObj<PatternLinearEvaluator> {
+    let res_cache = Arc::new(ResCacheTable::new(
+        config.res_cache.buckets,
+        config.res_cache.entries_per_bucket,
+    ));
+    let eval_cache = Arc::new(EvalCacheTable::new(
+        config.eval_cache.buckets,
+        config.eval_cache.entries_per_bucket,
+    ));
+    let evaluator = Arc::new(PatternLinearEvaluator::load(&config.eval_table).unwrap());
+    let mut solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, config.search.clone(), 0);
+    solve_obj.local_res_cache = LocalResCache::new(config.local_res_cache_entries);
+    solve_obj
 }

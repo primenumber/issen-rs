@@ -23,6 +23,7 @@ use reqwest::Client;
 use std::fs::File;
 use std::io::prelude::*;
 use std::io::BufReader;
+use std::path::Path;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -153,7 +154,16 @@ fn report_stats(stats: &[Stat]) {
 const FFO_PROBLEM_SETS: [&str; 4] = ["1-19", "20-39", "40-59", "60-79"];
 
 fn ffo_benchmark(matches: &ArgMatches) {
-    let mut solve_obj = setup_default();
+    let config = match matches.get_one::<String>("config") {
+        Some(path) => SolverConfig::load(Path::new(path)).unwrap_or_else(|e| {
+            eprintln!("{:#}", e);
+            std::process::exit(2);
+        }),
+        None => SolverConfig::default(),
+    };
+    // 再現できるよう、使った設定を出力する
+    println!("```toml\n{}```", config.to_toml());
+    let mut solve_obj = setup_with_config(&config);
     let mut stats = Vec::new();
     let worker_urls = match matches.get_many("workers") {
         Some(w) => w.cloned().collect::<Vec<String>>(),
@@ -163,7 +173,10 @@ fn ffo_benchmark(matches: &ArgMatches) {
         Some(p) => p.cloned().collect::<Vec<String>>(),
         None => FFO_PROBLEM_SETS.iter().map(|s| s.to_string()).collect(),
     };
-    let num_threads = matches.get_one::<usize>("threads").copied();
+    let num_threads = matches
+        .get_one::<usize>("threads")
+        .copied()
+        .or(config.threads);
     for set in &problem_sets {
         // 番号は問題セット名の先頭の数字から始める（例: "40-59" なら 40）
         let mut index: usize = set.split('-').next().unwrap().parse().unwrap();
@@ -274,8 +287,14 @@ fn main() {
                     Arg::new("threads")
                         .short('t')
                         .long("threads")
-                        .help("Number of search threads (default: number of logical CPUs)")
-                        .value_parser(value_parser!(usize)),
+                        .help("Number of search threads (default: threads in the config, or number of logical CPUs)")
+                        .value_parser(clap::builder::RangedU64ValueParser::<usize>::new().range(1..)),
+                )
+                .arg(
+                    Arg::new("config")
+                        .short('c')
+                        .long("config")
+                        .help("Solver config file in TOML (see configs/default.toml)"),
                 ),
         )
         .subcommand(

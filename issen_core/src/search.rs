@@ -33,17 +33,45 @@ pub struct SolveResponse {
     pub st_cut_count: usize,
 }
 
-#[derive(Clone)]
+/// 探索のパラメータ。空きマス数の閾値の意味は各フィールドのコメントを参照。
+/// 設定ファイル（`SolverConfig`）から読むときは、書かれていないフィールドに `Default` の値を使う。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SearchParams {
+    /// move ordering で評価値が最善手より大きく劣る手を探索しない（完全読みではなくなる）
     pub reduce: bool,
+    /// この深さ以上では並列探索をやめて逐次探索に移る
     pub parallel_depth_limit: i8,
+    /// 空きマスがこれより少ない局面は逐次探索（solve_inner）に移る
     pub parallel_empties_limit: i8,
+    /// 空きマスがこれ以上の局面は、評価値で手を並べ替える
     pub eval_ordering_limit: i8,
+    /// 空きマスがこれ以上の局面は、共有置換表を使う
     pub res_cache_limit: i8,
+    /// 空きマスがこれ以上の局面は、スレッドごとの置換表を使う
     pub local_res_cache_limit: i8,
+    /// 空きマスがこれ以上の局面は、安定石による枝刈りを試す
     pub stability_cut_limit: i8,
+    /// 空きマスがこれ以上の局面は、fastest-first で手を並べ替える
     pub ffs_ordering_limit: i8,
+    /// 空きマスがこれ以上の局面は、マスの種類による静的な順序で手を並べる
     pub static_ordering_limit: i8,
+}
+
+impl Default for SearchParams {
+    fn default() -> Self {
+        SearchParams {
+            reduce: false,
+            parallel_depth_limit: 16,
+            parallel_empties_limit: 16,
+            eval_ordering_limit: 15,
+            res_cache_limit: 14,
+            local_res_cache_limit: 10,
+            stability_cut_limit: 8,
+            ffs_ordering_limit: 6,
+            static_ordering_limit: 5,
+        }
+    }
 }
 
 pub struct SolveObj<Eval: Evaluator> {
