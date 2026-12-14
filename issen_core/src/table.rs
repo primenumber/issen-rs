@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod test;
 use crate::bits::*;
 use crate::board::*;
 use crate::hand::*;
@@ -9,7 +11,9 @@ use std::io::Write;
 pub trait CacheElement: Clone + Default {
     fn has_key(&self, board: Board) -> bool;
     fn get_key(&self) -> Board;
-    fn update(&mut self, that: &Self);
+    fn generation(&self) -> u32;
+    /// 同じ局面のエントリ `that` の内容を取り込む
+    fn merge(&mut self, that: &Self);
 }
 
 #[derive(Clone)]
@@ -47,26 +51,20 @@ impl CacheElement for EvalCache {
         self.board
     }
 
-    fn update(&mut self, that: &Self) {
-        if that.board == self.board {
-            if that.depth >= self.depth {
-                if that.depth == self.depth {
-                    let lower = self.lower.max(that.lower);
-                    let upper = self.upper.min(that.upper);
-                    *self = that.clone();
-                    self.lower = lower;
-                    self.upper = upper;
-                } else {
-                    *self = that.clone();
-                }
-                self.generation = that.generation;
-            }
-        } else {
-            let empty_self = popcnt(self.board.empty());
-            let empty_that = popcnt(that.board.empty());
-            if empty_that >= empty_self || that.generation > self.generation {
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    fn merge(&mut self, that: &Self) {
+        if that.depth >= self.depth {
+            if that.depth == self.depth {
+                let lower = self.lower.max(that.lower);
+                let upper = self.upper.min(that.upper);
                 *self = that.clone();
-                self.generation = that.generation;
+                self.lower = lower;
+                self.upper = upper;
+            } else {
+                *self = that.clone();
             }
         }
     }
@@ -105,69 +103,117 @@ impl CacheElement for ResCache {
         self.board
     }
 
-    fn update(&mut self, that: &Self) {
-        if that.board == self.board {
-            let lower = self.lower.max(that.lower);
-            let upper = self.upper.min(that.upper);
-            *self = that.clone();
-            self.lower = lower;
-            self.upper = upper;
-            self.generation = that.generation;
-        } else {
-            let empty_self = popcnt(self.board.empty());
-            let empty_that = popcnt(that.board.empty());
-            if empty_that >= empty_self || that.generation > self.generation {
-                *self = that.clone();
-                self.generation = that.generation;
-            }
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    fn merge(&mut self, that: &Self) {
+        let lower = self.lower.max(that.lower);
+        let upper = self.upper.min(that.upper);
+        *self = that.clone();
+        self.lower = lower;
+        self.upper = upper;
+    }
+}
+
+/// 1つのクラスタに入れるエントリ数。クラスタは 128 バイトに揃える。
+pub const RES_CACHE_SLOTS: usize = 5; // 24 バイト × 5
+pub const EVAL_CACHE_SLOTS: usize = 4; // 32 バイト × 4
+
+/// 同じインデックスに対応する N 個のエントリ（N-way セットアソシアティブ）
+#[derive(Clone)]
+#[repr(C, align(128))]
+struct Cluster<T: CacheElement, const N: usize> {
+    slots: [T; N],
+}
+
+impl<T: CacheElement, const N: usize> Default for Cluster<T, N> {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| T::default()),
+        }
+    }
+}
+
+const EMPTY_KEY: Board = Board {
+    player: 0,
+    opponent: 0,
+};
+
+/// 置き換えるときの優先度。小さいほど先に追い出す（空きスロット → 古い世代 → 空きマスが少ない局面）。
+fn eviction_key<T: CacheElement>(elem: &T) -> (bool, u32, i8) {
+    let board = elem.get_key();
+    if board == EMPTY_KEY {
+        (false, 0, 0)
+    } else {
+        (true, elem.generation(), popcnt(board.empty()))
+    }
+}
+
+impl<T: CacheElement, const N: usize> Cluster<T, N> {
+    fn get(&self, board: Board) -> Option<T> {
+        self.slots.iter().find(|elem| elem.has_key(board)).cloned()
+    }
+
+    fn update(&mut self, new_elem: &T) {
+        let board = new_elem.get_key();
+        if let Some(elem) = self.slots.iter_mut().find(|elem| elem.has_key(board)) {
+            elem.merge(new_elem);
+            return;
+        }
+        let victim = self
+            .slots
+            .iter_mut()
+            .min_by_key(|elem| eviction_key(*elem))
+            .unwrap();
+        let (occupied, generation, empties) = eviction_key(victim);
+        // 全スロットが同じ世代の、より空きマスの多い局面で埋まっているときは入れない
+        if !occupied || new_elem.generation() > generation || popcnt(board.empty()) >= empties {
+            *victim = new_elem.clone();
         }
     }
 }
 
 #[derive(Clone)]
-pub struct CacheArray<T: CacheElement> {
-    ary: Vec<T>,
+pub struct CacheArray<T: CacheElement, const N: usize> {
+    clusters: Vec<Cluster<T, N>>,
     cycle: u64,
 }
 
-impl<T: CacheElement> CacheArray<T> {
-    pub fn new(size: usize) -> CacheArray<T> {
-        let dummy: T = Default::default();
+impl<T: CacheElement, const N: usize> CacheArray<T, N> {
+    /// `size` はエントリ数。N 個ずつクラスタにまとめる。
+    pub fn new(size: usize) -> CacheArray<T, N> {
+        let clusters = size.div_ceil(N).max(1);
         CacheArray {
-            ary: vec![dummy; size],
-            cycle: size as u64,
+            clusters: (0..clusters).map(|_| Cluster::default()).collect(),
+            cycle: clusters as u64,
         }
     }
 
     pub fn get(&self, board: Board, hash: u64) -> Option<T> {
         let index = (hash % self.cycle) as usize;
-        let elem = &self.ary[index];
-        if elem.has_key(board) {
-            Some(elem.clone())
-        } else {
-            None
-        }
+        self.clusters[index].get(board)
     }
 
     pub fn update(&mut self, new_elem: &T, hash: u64) {
         let index = (hash % self.cycle) as usize;
-        let elem = &mut self.ary[index];
-        elem.update(new_elem);
+        self.clusters[index].update(new_elem);
     }
 }
 
-pub struct CacheTable<T: CacheElement> {
-    arrays: Vec<CachePadded<Mutex<CacheArray<T>>>>,
+pub struct CacheTable<T: CacheElement, const N: usize> {
+    arrays: Vec<CachePadded<Mutex<CacheArray<T, N>>>>,
     buckets: u64,
 }
 
-impl<T: CacheElement> CacheTable<T> {
-    pub fn new(buckets: usize, capacity_per_bucket: usize) -> CacheTable<T> {
+impl<T: CacheElement, const N: usize> CacheTable<T, N> {
+    /// `capacity_per_bucket` はバケットあたりのエントリ数
+    pub fn new(buckets: usize, capacity_per_bucket: usize) -> CacheTable<T, N> {
         let mut vec = Vec::new();
         for _ in 0..buckets {
-            vec.push(Mutex::new(CacheArray::<T>::new(capacity_per_bucket)).into());
+            vec.push(Mutex::new(CacheArray::<T, N>::new(capacity_per_bucket)).into());
         }
-        CacheTable::<T> {
+        CacheTable::<T, N> {
             arrays: vec,
             buckets: buckets as u64,
         }
@@ -195,8 +241,10 @@ impl<T: CacheElement> CacheTable<T> {
     }
 }
 
-pub type EvalCacheTable = CacheTable<EvalCache>;
-pub type ResCacheTable = CacheTable<ResCache>;
+pub type EvalCacheTable = CacheTable<EvalCache, EVAL_CACHE_SLOTS>;
+pub type ResCacheTable = CacheTable<ResCache, RES_CACHE_SLOTS>;
+/// スレッドごとの完全読みの置換表
+pub type LocalResCache = CacheArray<ResCache, RES_CACHE_SLOTS>;
 
 pub fn make_record(
     generation: u32,

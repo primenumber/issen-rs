@@ -49,7 +49,7 @@ pub struct SearchParams {
 pub struct SolveObj<Eval: Evaluator> {
     pub res_cache: Arc<ResCacheTable>,
     pub eval_cache: Arc<EvalCacheTable>,
-    pub local_res_cache: CacheArray<ResCache>,
+    pub local_res_cache: LocalResCache,
     pub evaluator: Arc<Eval>,
     pub last_cache: Arc<LastCache>,
     pub params: SearchParams,
@@ -103,7 +103,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
         SolveObj {
             res_cache,
             eval_cache,
-            local_res_cache: CacheArray::<ResCache>::new(65536),
+            local_res_cache: LocalResCache::new(65536),
             evaluator,
             last_cache: Arc::new(LastCache::new()),
             params,
