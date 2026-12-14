@@ -5,16 +5,53 @@ use crate::eval::*;
 use crate::hand::*;
 use crate::search::*;
 use crate::table::*;
-use dashmap::DashMap;
 use std::cmp::max;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
+// 並列部分で探索中の局面の印。局面のハッシュで引くカウンタの配列で、
+// 値はその位置の局面を探索しているスレッド数。
+// ハッシュが衝突すると別の局面も探索中に見えるが、後回しにする手が変わるだけで探索結果は変わらない。
+// ロックもメモリ確保もしないので、全スレッドが同じ局面を同時に訪れてもブロックしない
+struct SearchingTable {
+    counts: Vec<AtomicU32>,
+}
+
+impl SearchingTable {
+    const BITS: u32 = 16;
+
+    fn new() -> Self {
+        Self {
+            counts: (0..(1usize << Self::BITS)).map(|_| AtomicU32::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn slot(&self, board: Board) -> &AtomicU32 {
+        let hash = board.player.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ board.opponent.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31);
+        let index = (hash.wrapping_mul(0xff51_afd7_ed55_8ccd) >> (64 - Self::BITS)) as usize;
+        unsafe { self.counts.get_unchecked(index) }
+    }
+
+    fn start_search(&self, board: Board) {
+        self.slot(board).fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finish_search(&self, board: Board) {
+        self.slot(board).fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn is_searching(&self, board: Board) -> bool {
+        self.slot(board).load(Ordering::Relaxed) != 0
+    }
+}
+
 struct ABDADAContext<Eval: Evaluator> {
     solve_obj: SolveObj<Eval>,
-    // 並列部分で探索中の子局面と、その局面を探索しているスレッド数
-    cs_hash: Arc<DashMap<Board, u32>>,
+    // 並列部分で探索中の局面
+    cs_hash: Arc<SearchingTable>,
     finished: Arc<AtomicBool>,
     stats: SolveStat,
 }
@@ -49,7 +86,7 @@ fn simplified_abdada_body<Eval: Evaluator>(
             }
             continue;
         }
-        if defer_search(next, &ctx.cs_hash) {
+        if ctx.cs_hash.is_searching(next) {
             deffered.push((pos, next));
             continue;
         }
@@ -64,9 +101,9 @@ fn simplified_abdada_body<Eval: Evaluator>(
                 }
             }
         }
-        start_search(next, &ctx.cs_hash);
+        ctx.cs_hash.start_search(next);
         let (cres, _chand) = simplified_abdada_intro(ctx, next, (-alpha - 1, -alpha), false, depth + 1)?;
-        finish_search(next, &ctx.cs_hash);
+        ctx.cs_hash.finish_search(next);
         let mut tmp = -cres;
         if alpha < tmp && tmp < beta {
             let (cres, _chand) = simplified_abdada_intro(ctx, next, (-beta, -tmp), false, depth + 1)?;
@@ -116,7 +153,7 @@ fn simplified_abdada_intro<Eval: Evaluator>(
         return Some((res, None));
     }
     ctx.stats.merge(SolveStat::one());
-    if ctx.finished.load(std::sync::atomic::Ordering::SeqCst) {
+    if ctx.finished.load(Ordering::SeqCst) {
         return None;
     }
     match stability_cut(board, (alpha, beta)) {
@@ -143,22 +180,6 @@ fn simplified_abdada_intro<Eval: Evaluator>(
     Some((res, best))
 }
 
-fn start_search(board: Board, cs_hash: &DashMap<Board, u32>) {
-    *cs_hash.entry(board).or_insert(0) += 1;
-}
-
-fn finish_search(board: Board, cs_hash: &DashMap<Board, u32>) {
-    // 他のスレッドがまだ探索中なら印を残す
-    cs_hash.remove_if_mut(&board, |_, count| {
-        *count -= 1;
-        *count == 0
-    });
-}
-
-fn defer_search(board: Board, cs_hash: &DashMap<Board, u32>) -> bool {
-    cs_hash.contains_key(&board)
-}
-
 pub fn simplified_abdada<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
@@ -169,7 +190,7 @@ pub fn simplified_abdada<Eval: Evaluator>(
 ) -> (i8, Option<Hand>, SolveStat) {
     thread::scope(|s| {
         let mut handles = Vec::new();
-        let cs_hash = Arc::new(DashMap::new());
+        let cs_hash = Arc::new(SearchingTable::new());
         let finished = Arc::new(AtomicBool::new(false));
         let num_threads = num_threads.unwrap_or(num_cpus::get());
         for _ in 0..num_threads {
@@ -185,7 +206,7 @@ pub fn simplified_abdada<Eval: Evaluator>(
                     stats: SolveStat::zero(),
                 };
                 let res = simplified_abdada_intro(&mut ctx, board, (alpha, beta), passed, depth);
-                finished2.store(true, std::sync::atomic::Ordering::SeqCst);
+                finished2.store(true, Ordering::SeqCst);
                 (res, ctx.stats)
             }));
         }
