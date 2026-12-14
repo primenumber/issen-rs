@@ -5,7 +5,7 @@ use crate::eval::*;
 use crate::hand::*;
 use crate::search::*;
 use crate::table::*;
-use dashmap::DashSet;
+use dashmap::DashMap;
 use std::cmp::max;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -13,7 +13,8 @@ use std::thread;
 
 struct ABDADAContext<Eval: Evaluator> {
     solve_obj: SolveObj<Eval>,
-    cs_hash: Arc<DashSet<Board>>,
+    // 並列部分で探索中の子局面と、その局面を探索しているスレッド数
+    cs_hash: Arc<DashMap<Board, u32>>,
     finished: Arc<AtomicBool>,
     stats: SolveStat,
 }
@@ -142,16 +143,20 @@ fn simplified_abdada_intro<Eval: Evaluator>(
     Some((res, best))
 }
 
-fn start_search(board: Board, cs_hash: &Arc<DashSet<Board>>) {
-    cs_hash.insert(board);
+fn start_search(board: Board, cs_hash: &DashMap<Board, u32>) {
+    *cs_hash.entry(board).or_insert(0) += 1;
 }
 
-fn finish_search(board: Board, cs_hash: &Arc<DashSet<Board>>) {
-    cs_hash.remove(&board);
+fn finish_search(board: Board, cs_hash: &DashMap<Board, u32>) {
+    // 他のスレッドがまだ探索中なら印を残す
+    cs_hash.remove_if_mut(&board, |_, count| {
+        *count -= 1;
+        *count == 0
+    });
 }
 
-fn defer_search(board: Board, cs_hash: &Arc<DashSet<Board>>) -> bool {
-    cs_hash.contains(&board)
+fn defer_search(board: Board, cs_hash: &DashMap<Board, u32>) -> bool {
+    cs_hash.contains_key(&board)
 }
 
 pub fn simplified_abdada<Eval: Evaluator>(
@@ -164,7 +169,7 @@ pub fn simplified_abdada<Eval: Evaluator>(
 ) -> (i8, Option<Hand>, SolveStat) {
     thread::scope(|s| {
         let mut handles = Vec::new();
-        let cs_hash = Arc::new(DashSet::new());
+        let cs_hash = Arc::new(DashMap::new());
         let finished = Arc::new(AtomicBool::new(false));
         let num_threads = num_threads.unwrap_or(num_cpus::get());
         for _ in 0..num_threads {
