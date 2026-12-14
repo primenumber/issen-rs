@@ -149,54 +149,29 @@ fn report_stats(stats: &[Stat]) {
     );
 }
 
+const FFO_PROBLEM_SETS: [&str; 4] = ["1-19", "20-39", "40-59", "60-79"];
+
 fn ffo_benchmark(matches: &ArgMatches) {
     let mut solve_obj = setup_default();
-    let mut index: usize = 1;
     let mut stats = Vec::new();
     let worker_urls = match matches.get_many("workers") {
         Some(w) => w.cloned().collect::<Vec<String>>(),
         None => Vec::new(),
     };
-    //stats.extend(solve_ffo(
-    //    "problem/hard-20.obf",
-    //    &mut index,
-    //    &search_params,
-    //    evaluator.clone(),
-    //    &mut res_cache,
-    //    &mut eval_cache,
-    //));
-    //stats.extend(solve_ffo(
-    //    "problem/hard-25.obf",
-    //    &mut index,
-    //    &search_params,
-    //    evaluator.clone(),
-    //    &mut res_cache,
-    //    &mut eval_cache,
-    //));
-    stats.extend(solve_ffo(
-        "problem/fforum-1-19.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
-    stats.extend(solve_ffo(
-        "problem/fforum-20-39.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
-    stats.extend(solve_ffo(
-        "problem/fforum-40-59.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
-    stats.extend(solve_ffo(
-        "problem/fforum-60-79.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
+    let problem_sets = match matches.get_many::<String>("problems") {
+        Some(p) => p.cloned().collect::<Vec<String>>(),
+        None => FFO_PROBLEM_SETS.iter().map(|s| s.to_string()).collect(),
+    };
+    for set in &problem_sets {
+        // 番号は問題セット名の先頭の数字から始める（例: "40-59" なら 40）
+        let mut index: usize = set.split('-').next().unwrap().parse().unwrap();
+        stats.extend(solve_ffo(
+            &format!("problem/fforum-{}.obf", set),
+            &mut index,
+            &mut solve_obj,
+            &worker_urls,
+        ));
+    }
     report_stats(&stats);
 }
 
@@ -283,7 +258,15 @@ fn main() {
         .subcommand(
             Command::new("ffobench")
                 .about("Run FFO benchmark 1-79")
-                .arg(arg_worker_urls.clone()),
+                .arg(arg_worker_urls.clone())
+                .arg(
+                    Arg::new("problems")
+                        .short('p')
+                        .long("problems")
+                        .help("Problem sets to solve (default: all)")
+                        .action(ArgAction::Append)
+                        .value_parser(FFO_PROBLEM_SETS),
+                ),
         )
         .subcommand(
             Command::new("play")
