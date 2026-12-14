@@ -324,6 +324,16 @@ impl Board {
         }
     }
 
+    /// 着手可能位置 `mobility`（`self.mobility_bits()` の値）が分かっているときの `next_iter`
+    #[inline]
+    pub fn next_iter_with_mobility(&self, mobility: u64) -> PlayIterator {
+        debug_assert_eq!(mobility, self.mobility_bits());
+        PlayIterator {
+            board: *self,
+            remain: mobility,
+        }
+    }
+
     pub fn is_gameover(&self) -> bool {
         if !self.mobility().is_empty() {
             return false;
@@ -663,9 +673,13 @@ impl fmt::Display for BoardWithColor {
 }
 
 pub fn weighted_mobility(board: &Board) -> i8 {
-    let b = board.mobility_bits();
+    weighted_mobility_from_bits(board.mobility_bits())
+}
+
+/// 着手可能位置 `mobility_bits` から `weighted_mobility` を計算する（隅を2倍に数える）
+pub fn weighted_mobility_from_bits(mobility_bits: u64) -> i8 {
     let corner = 0x8100000000000081u64;
-    popcnt(b) + popcnt(b & corner)
+    popcnt(mobility_bits) + popcnt(mobility_bits & corner)
 }
 
 const fn stable_bits_8(board: Board, passed: bool, memo: &[Option<u64>]) -> u64 {

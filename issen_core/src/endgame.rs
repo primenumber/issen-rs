@@ -58,6 +58,7 @@ fn static_order<Eval: Evaluator>(
     board: Board,
     (mut alpha, beta): (i8, i8),
     passed: bool,
+    mobility: Option<u64>,
 ) -> (i8, SolveStat) {
     let mut pass = true;
     let mut res = -(BOARD_SIZE as i8);
@@ -67,7 +68,7 @@ fn static_order<Eval: Evaluator>(
         0x3C3C_FFFF_FFFF_3C3C, // Normal
         0x42C3_0000_0000_C342, // C + X
     ];
-    let mobility_bits = board.mobility_bits();
+    let mobility_bits = mobility.unwrap_or_else(|| board.mobility_bits());
     for mask in MASKS.iter() {
         let mut remain = mobility_bits & mask;
         while remain != 0 {
@@ -96,22 +97,24 @@ fn static_order<Eval: Evaluator>(
     (res, stat)
 }
 
+// next_mobility: 分かっていれば next.mobility_bits() の値
 fn negascout_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     next: Board,
     (alpha, beta): (i8, i8),
     is_first: bool,
+    next_mobility: Option<u64>,
 ) -> (i8, SolveStat) {
     if is_first {
-        solve_inner(solve_obj, next, (-beta, -alpha), false)
+        solve_inner_impl(solve_obj, next, (-beta, -alpha), false, next_mobility)
     } else {
-        let (res, mut stat) = solve_inner(solve_obj, next, (-alpha - 1, -alpha), false);
+        let (res, mut stat) = solve_inner_impl(solve_obj, next, (-alpha - 1, -alpha), false, next_mobility);
         let mut neg_result = -res;
         if neg_result >= beta {
             return (res, stat);
         }
         if neg_result > alpha {
-            let (res2, stat2) = solve_inner(solve_obj, next, (-beta, -neg_result), false);
+            let (res2, stat2) = solve_inner_impl(solve_obj, next, (-beta, -neg_result), false, next_mobility);
             stat.merge(stat2);
             neg_result = -res2;
         }
@@ -124,17 +127,27 @@ fn fastest_first<Eval: Evaluator>(
     board: Board,
     (mut alpha, beta): (i8, i8),
     passed: bool,
+    mobility: Option<u64>,
 ) -> (i8, SolveStat) {
     const MAX_FFS_NEXT: usize = 20;
-    let mut nexts = ArrayVec::<_, MAX_FFS_NEXT>::new();
-    for (next, _pos) in board.next_iter() {
-        nexts.push((weighted_mobility(&next), next));
+    let mobility = mobility.unwrap_or_else(|| board.mobility_bits());
+    // 子局面とその着手可能位置。着手可能位置は並べ替えに使い、子の探索にも渡して計算し直さないようにする
+    let mut nexts = ArrayVec::<(Board, u64), MAX_FFS_NEXT>::new();
+    // 並べ替えのキー: 上位 8 ビットが weighted_mobility、下位 8 ビットが nexts の添字。
+    // 添字が一意なので、同じ weighted_mobility の手は生成順のまま並ぶ（安定ソートと同じ順序になる）
+    let mut order = ArrayVec::<u16, MAX_FFS_NEXT>::new();
+    for (next, _pos) in board.next_iter_with_mobility(mobility) {
+        let next_mobility = next.mobility_bits();
+        let weighted = weighted_mobility_from_bits(next_mobility);
+        order.push(((weighted as u16) << 8) | nexts.len() as u16);
+        nexts.push((next, next_mobility));
     }
-    nexts.sort_by(|a, b| a.0.cmp(&b.0));
+    order.sort_unstable();
     let mut res = -(BOARD_SIZE as i8);
     let mut stat = SolveStat::one();
-    for (i, &(_, next)) in nexts.iter().enumerate() {
-        let (child_res, child_stat) = negascout_impl(solve_obj, next, (alpha, beta), i == 0);
+    for (i, &key) in order.iter().enumerate() {
+        let (next, next_mobility) = nexts[(key & 0xff) as usize];
+        let (child_res, child_stat) = negascout_impl(solve_obj, next, (alpha, beta), i == 0, Some(next_mobility));
         res = max(res, -child_res);
         stat.merge(child_stat);
         alpha = max(alpha, res);
@@ -166,7 +179,7 @@ fn move_ordering_by_eval<Eval: Evaluator>(
     let mut best = None;
     let mut stat = SolveStat::one();
     for (i, &(pos, next)) in v.iter().enumerate() {
-        let (child_res, child_stat) = negascout_impl(solve_obj, next, (alpha, beta), i == 0);
+        let (child_res, child_stat) = negascout_impl(solve_obj, next, (alpha, beta), i == 0, None);
         if -child_res > res {
             res = -child_res;
             best = Some(pos);
@@ -192,8 +205,19 @@ fn move_ordering_by_eval<Eval: Evaluator>(
 pub fn solve_inner<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+) -> (i8, SolveStat) {
+    solve_inner_impl(solve_obj, board, (alpha, beta), passed, None)
+}
+
+// mobility: 分かっていれば board.mobility_bits() の値（親の fastest-first で計算済みのもの）
+fn solve_inner_impl<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
     (mut alpha, mut beta): (i8, i8),
     passed: bool,
+    mobility: Option<u64>,
 ) -> (i8, SolveStat) {
     let rem = popcnt(board.empty());
     if rem == 0 {
@@ -203,7 +227,7 @@ pub fn solve_inner<Eval: Evaluator>(
     } else if rem < solve_obj.params.static_ordering_limit {
         naive(solve_obj, board, (alpha, beta), passed)
     } else if rem < solve_obj.params.ffs_ordering_limit {
-        static_order(solve_obj, board, (alpha, beta), passed)
+        static_order(solve_obj, board, (alpha, beta), passed, mobility)
     } else {
         if rem >= solve_obj.params.stability_cut_limit {
             match stability_cut(board, (alpha, beta)) {
@@ -213,7 +237,7 @@ pub fn solve_inner<Eval: Evaluator>(
             }
         }
         if rem < solve_obj.params.local_res_cache_limit {
-            fastest_first(solve_obj, board, (alpha, beta), passed)
+            fastest_first(solve_obj, board, (alpha, beta), passed, mobility)
         } else if rem < solve_obj.params.res_cache_limit {
             let mut crc64 = Crc64::new();
             crc64.write(&board.player.to_le_bytes()).unwrap();
@@ -225,7 +249,7 @@ pub fn solve_inner<Eval: Evaluator>(
                 CacheLookupResult::Cut(v) => return (v, SolveStat::zero()),
                 CacheLookupResult::NoCut(l, u, _) => (l, u),
             };
-            let (res, stat) = fastest_first(solve_obj, board, (alpha, beta), passed);
+            let (res, stat) = fastest_first(solve_obj, board, (alpha, beta), passed, mobility);
             let record = make_record(
                 solve_obj.local_cache_generation,
                 board,
@@ -241,7 +265,7 @@ pub fn solve_inner<Eval: Evaluator>(
                 CacheLookupResult::Cut(v) => return (v, SolveStat::zero()),
                 CacheLookupResult::NoCut(l, u, _) => (l, u),
             };
-            let (res, stat) = fastest_first(solve_obj, board, (alpha, beta), passed);
+            let (res, stat) = fastest_first(solve_obj, board, (alpha, beta), passed, mobility);
             update_table(
                 &solve_obj.res_cache,
                 solve_obj.cache_generation,
