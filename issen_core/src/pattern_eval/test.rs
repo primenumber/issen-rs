@@ -134,3 +134,23 @@ fn test_eval_matches_reference() {
         );
     }
 }
+
+// eval_children（親局面からの差分で計算）が、子局面を1つずつ評価した値と一致すること
+#[test]
+fn test_eval_children_matches_eval() {
+    let evaluator = PatternLinearEvaluator::load(&workspace_path("table-220710")).unwrap();
+    let mut checked = 0;
+    for board in eval_test_boards() {
+        let children: Vec<(Board, u64)> = board
+            .next_iter()
+            .map(|(child, _)| (child, child.mobility_bits()))
+            .collect();
+        let mut scores = vec![0; children.len()];
+        evaluator.eval_children(board, &children, &mut scores);
+        for (&(child, _), &score) in children.iter().zip(scores.iter()) {
+            assert_eq!(score, evaluator.eval(child), "{:?} -> {:?}", board, child);
+            checked += 1;
+        }
+    }
+    assert!(checked > 100000);
+}

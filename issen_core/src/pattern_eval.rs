@@ -487,6 +487,21 @@ impl<const W: usize> IndicesVectorizer<W> {
         }
         indices
     }
+
+    // マス `pos` だけに石がある場合の feature_indices の手番側の寄与
+    fn square_indices(&self, pos: usize) -> [u16x16; INDICES_VECTORIZER_VECTOR_COUNT] {
+        let chunk_idx = pos / W;
+        let bits = 1usize << (pos % W);
+        let offset_base = INDICES_VECTORIZER_LEN * (bits + (1 << W) * chunk_idx);
+        let mut indices = [Simd::splat(0); INDICES_VECTORIZER_VECTOR_COUNT];
+        for (vidx, idx) in indices.iter_mut().enumerate() {
+            *idx = Simd::from_slice(unsafe {
+                self.indices
+                    .get_unchecked((offset_base + 16 * vidx)..(offset_base + 16 * (vidx + 1)))
+            });
+        }
+        indices
+    }
 }
 
 // configuable
@@ -618,6 +633,12 @@ impl PatternLinearEvaluator {
     }
 
     fn eval_impl(&self, board: Board, mobility: u64) -> i32 {
+        let vidx = self.vectorizer.feature_indices(board);
+        self.eval_from_indices(board, mobility, vidx)
+    }
+
+    // vidx: board の feature_indices
+    fn eval_from_indices(&self, board: Board, mobility: u64, vidx: [u16x16; INDICES_VECTORIZER_VECTOR_COUNT]) -> i32 {
         let rem: usize = popcnt(board.empty()) as usize;
         let stones = (BOARD_SIZE - rem)
             .max(*self.stones_range.start() as usize)
@@ -635,7 +656,6 @@ impl PatternLinearEvaluator {
         let mut score = score as i32;
 
         // pattern-based scores
-        let vidx = self.vectorizer.feature_indices(board);
         score += self.lookup_patterns(param, vidx);
         score
     }
@@ -661,6 +681,38 @@ impl Evaluator for PatternLinearEvaluator {
     fn eval_with_mobility(&self, board: Board, mobility: u64) -> i16 {
         debug_assert_eq!(mobility, board.mobility_bits());
         Self::smooth_val(self.eval_impl(board, mobility))
+    }
+
+    // 子局面のパターンのインデックスを、親局面からの差分で求める。
+    // インデックスは各マスの寄与の和（手番側の石は1倍、相手の石は2倍）なので、
+    // 手番を入れ替えた親局面のインデックスに、置いた石と返した石の寄与（相手の石として2倍、
+    // 返した石は元の1倍を引いて差し引き1倍）を足せばよい
+    fn eval_children(&self, board: Board, children: &[(Board, u64)], scores: &mut [i16]) {
+        let base = self.vectorizer.feature_indices(board.pass_unchecked());
+        for (score, &(child, mobility)) in scores.iter_mut().zip(children.iter()) {
+            debug_assert_eq!(mobility, child.mobility_bits());
+            let placed = board.empty() & !child.empty();
+            let flipped = board.opponent & !child.player;
+            let mut vidx = base;
+            let placed_indices = self
+                .vectorizer
+                .square_indices(placed.trailing_zeros() as usize);
+            for (idx, &v) in vidx.iter_mut().zip(placed_indices.iter()) {
+                *idx += v + v;
+            }
+            let mut remain = flipped;
+            while remain != 0 {
+                let pos = remain.trailing_zeros() as usize;
+                remain &= remain - 1;
+                for (idx, &v) in vidx
+                    .iter_mut()
+                    .zip(self.vectorizer.square_indices(pos).iter())
+                {
+                    *idx += v;
+                }
+            }
+            *score = Self::smooth_val(self.eval_from_indices(child, mobility, vidx));
+        }
     }
 
     fn score_scale(&self) -> i16 {
