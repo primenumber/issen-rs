@@ -25,6 +25,9 @@ pub struct TableSize {
 pub struct SolverConfig {
     /// 評価テーブルのディレクトリ（作業ディレクトリからの相対パス）
     pub eval_table: PathBuf,
+    /// move ordering の評価値探索で使う、パターンを減らした軽い評価テーブルのディレクトリ
+    /// （パターンの定義は configs/ordering-eval/config.yaml）。指定しなければ eval_table を使う
+    pub ordering_eval_table: Option<PathBuf>,
     /// 探索スレッド数。指定しなければ論理 CPU 数
     pub threads: Option<usize>,
     /// 完全読みの共有置換表
@@ -40,6 +43,7 @@ impl Default for SolverConfig {
     fn default() -> Self {
         SolverConfig {
             eval_table: PathBuf::from("table-220710"),
+            ordering_eval_table: None,
             threads: None,
             res_cache: TableSize {
                 buckets: 2048,
@@ -118,6 +122,9 @@ pub fn setup_with_config(config: &SolverConfig) -> SolveObj<PatternLinearEvaluat
     ));
     let evaluator = Arc::new(PatternLinearEvaluator::load(&config.eval_table).unwrap());
     let mut solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, config.search.clone(), 0);
+    if let Some(path) = &config.ordering_eval_table {
+        solve_obj.ordering_evaluator = Arc::new(PatternLinearEvaluator::load(path).unwrap());
+    }
     solve_obj.local_res_cache = LocalResCache::new(config.local_res_cache_entries);
     solve_obj
 }

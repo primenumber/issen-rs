@@ -78,6 +78,12 @@ pub struct SolveObj<Eval: Evaluator> {
     pub eval_cache: Arc<EvalCacheTable>,
     pub local_res_cache: LocalResCache,
     pub evaluator: Arc<Eval>,
+    // move ordering の評価値探索（深さ 1 以上）の末端で使う評価関数。
+    // パターンを減らした軽い評価関数を指定すると速くなる。指定しなければ evaluator と同じもの。
+    // 深さ 0（子局面の評価値そのもの）で手を並べるときは、精度のよい evaluator を使う。
+    // move ordering の評価値探索は eval_cache を使うので、evaluator と違う評価関数にするときは、
+    // 同じ eval_cache を evaluator での探索と共有しないこと（置換表に違う評価関数の値が混ざる）
+    pub ordering_evaluator: Arc<Eval>,
     pub last_cache: Arc<LastCache>,
     pub params: SearchParams,
     pub cache_generation: u32,
@@ -109,6 +115,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             eval_cache: self.eval_cache.clone(),
             local_res_cache: self.local_res_cache.clone(),
             evaluator: self.evaluator.clone(),
+            ordering_evaluator: self.ordering_evaluator.clone(),
             last_cache: self.last_cache.clone(),
             params: self.params.clone(),
             cache_generation: self.cache_generation.clone(),
@@ -131,6 +138,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             res_cache,
             eval_cache,
             local_res_cache: LocalResCache::new(65536),
+            ordering_evaluator: evaluator.clone(),
             evaluator,
             last_cache: Arc::new(LastCache::new()),
             params,
@@ -301,12 +309,14 @@ pub fn move_ordering_impl<Eval: Evaluator>(
     let rem = popcnt(board.empty());
     let max_depth = calc_max_depth(rem);
     let min_depth = (max_depth - 3).max(0);
-    // evaluator と eval_cache は pub なので、差し替えられていたら作り直す（ptr_eq は参照カウントに触れない）
-    if !Arc::ptr_eq(&solve_obj.ordering_searcher.evaluator, &solve_obj.evaluator)
-        || !Arc::ptr_eq(&solve_obj.ordering_searcher.cache, &solve_obj.eval_cache)
+    // ordering_evaluator と eval_cache は pub なので、差し替えられていたら作り直す（ptr_eq は参照カウントに触れない）
+    if !Arc::ptr_eq(
+        &solve_obj.ordering_searcher.evaluator,
+        &solve_obj.ordering_evaluator,
+    ) || !Arc::ptr_eq(&solve_obj.ordering_searcher.cache, &solve_obj.eval_cache)
     {
         solve_obj.ordering_searcher = make_ordering_searcher(
-            &solve_obj.evaluator,
+            &solve_obj.ordering_evaluator,
             &solve_obj.eval_cache,
             solve_obj.cache_generation,
         );

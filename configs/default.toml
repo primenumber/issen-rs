@@ -5,6 +5,10 @@
 # 評価テーブルのディレクトリ（作業ディレクトリからの相対パス）
 eval_table = "table-220710"
 
+# move ordering の評価値探索で使う、パターンを減らした軽い評価テーブルのディレクトリ。
+# 書かなければ eval_table を使う。パターンの定義は configs/ordering-eval/config.yaml
+# ordering_eval_table = "table-ordering-261215"
+
 # 探索スレッド数。書かなければ論理 CPU 数。ffobench の -t で上書きできる
 # threads = 32
 
