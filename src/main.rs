@@ -334,7 +334,12 @@ fn main() {
                 .arg(arg_output_file.clone())
                 .arg(Arg::new("from").required(true))
                 .arg(Arg::new("to").required(true))
-                .arg(Arg::new("width").required(true)),
+                .arg(Arg::new("width").required(true))
+                .arg(
+                    Arg::new("PATTERNS")
+                        .short('c')
+                        .help("パターンを読む評価関数の config.yaml（省略時は組み込みのパターン）"),
+                ),
         )
         .subcommand(
             Command::new("grow-book")

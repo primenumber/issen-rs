@@ -62,6 +62,11 @@ impl EvaluatorConfig {
     }
 }
 
+/// 評価関数の config.yaml に書かれたパターンのマスクを読む
+pub fn load_pattern_masks(config_path: &Path) -> Option<Vec<u64>> {
+    Some(EvaluatorConfig::from_file(config_path)?.masks)
+}
+
 struct PatternWeightTable {
     mask: u64,
     weights: Vec<i16>,

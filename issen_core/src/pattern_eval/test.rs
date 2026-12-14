@@ -154,3 +154,58 @@ fn test_eval_children_matches_eval() {
     }
     assert!(checked > 100000);
 }
+
+// パターンが少なく u16x16 1本に収まる評価関数（move ordering 用）でも、
+// eval と eval_children が参照実装と一致すること。重みは乱数で作る
+#[test]
+fn test_small_pattern_set_matches_reference() {
+    let config_path = workspace_path("configs/ordering-eval/config.yaml");
+    let config = EvaluatorConfig::from_file(&config_path).unwrap();
+    let (patterns, patterns_length, non_patterns_count) = config.pattern_info();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % 2001) as i16 - 1000
+    };
+    let weights = config
+        .stones_range
+        .clone()
+        .map(|_| {
+            let packed: Vec<i16> = (0..(patterns_length + non_patterns_count))
+                .map(|_| next())
+                .collect();
+            FoldedEvaluator::unpack_weights(&packed, &patterns, patterns_length)
+        })
+        .collect();
+    let folded = FoldedEvaluator { config, weights };
+    let evaluator = PatternLinearEvaluator::from_folded(&folded);
+    assert!(matches!(evaluator.kind, PatternEvaluatorKind::One(_)));
+    let mut checked = 0;
+    for board in eval_test_boards() {
+        assert_eq!(
+            evaluator.eval(board),
+            reference_eval(&folded, board),
+            "{:?}",
+            board
+        );
+        let children: Vec<(Board, u64)> = board
+            .next_iter()
+            .map(|(child, _)| (child, child.mobility_bits()))
+            .collect();
+        let mut scores = vec![0; children.len()];
+        evaluator.eval_children(board, &children, &mut scores);
+        for (&(child, _), &score) in children.iter().zip(scores.iter()) {
+            assert_eq!(
+                score,
+                reference_eval(&folded, child),
+                "{:?} -> {:?}",
+                board,
+                child
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 100000);
+}

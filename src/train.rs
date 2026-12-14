@@ -283,7 +283,11 @@ pub fn train(matches: &ArgMatches) -> Option<()> {
         boards.push(Board { player, opponent });
         scores.push(data[2].trim().parse().unwrap());
     }
-    let mut wp = WeightedPattern::new(&PATTERNS_LARGE);
+    let masks = match matches.get_one::<String>("PATTERNS") {
+        Some(config_path) => load_pattern_masks(Path::new(config_path))?,
+        None => PATTERNS_LARGE.to_vec(),
+    };
+    let mut wp = WeightedPattern::new(&masks);
     for stone_count in range_min..=range_max {
         eprintln!("Stone count = {}", stone_count);
         let stones_min = stone_count - width + 1;
