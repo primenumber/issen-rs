@@ -50,6 +50,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,
         eval_ordering_limit: 15,
+        eval_mobility_ordering_limit: 13,
         res_cache_limit: 12,
         local_res_cache_limit: 9,
         stability_cut_limit: 8,

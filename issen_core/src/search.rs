@@ -45,6 +45,9 @@ pub struct SearchParams {
     pub parallel_empties_limit: i8,
     /// 空きマスがこれ以上の局面は、評価値で手を並べ替える
     pub eval_ordering_limit: i8,
+    /// 空きマスがこれ以上で eval_ordering_limit より少ない局面は、fastest-first の代わりに、
+    /// 子局面の評価値（ordering_evaluator）と相手の weighted mobility を足したもので手を並べ替える
+    pub eval_mobility_ordering_limit: i8,
     /// 空きマスがこれ以上の局面は、共有置換表を使う
     pub res_cache_limit: i8,
     /// 空きマスがこれ以上の局面は、スレッドごとの置換表を使う
@@ -64,6 +67,7 @@ impl Default for SearchParams {
             parallel_depth_limit: 16,
             parallel_empties_limit: 16,
             eval_ordering_limit: 15,
+            eval_mobility_ordering_limit: 13,
             res_cache_limit: 14,
             local_res_cache_limit: 10,
             stability_cut_limit: 8,

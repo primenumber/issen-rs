@@ -161,12 +161,29 @@ fn fastest_first<Eval: Evaluator>(
     let mut nexts = ArrayVec::<(Board, u64), MAX_FFS_NEXT>::new();
     // 並べ替えのキー: 上位 8 ビットが weighted_mobility、下位 8 ビットが nexts の添字。
     // 添字が一意なので、同じ weighted_mobility の手は生成順のまま並ぶ（安定ソートと同じ順序になる）
-    let mut order = ArrayVec::<u16, MAX_FFS_NEXT>::new();
+    let mut order = ArrayVec::<u32, MAX_FFS_NEXT>::new();
     for (next, _pos) in board.next_iter_with_mobility(mobility) {
         let next_mobility = next.mobility_bits();
         let weighted = weighted_mobility_from_bits(next_mobility);
-        order.push(((weighted as u16) << 8) | nexts.len() as u16);
+        order.push(((weighted as u32) << 8) | nexts.len() as u32);
         nexts.push((next, next_mobility));
+    }
+    if popcnt(board.empty()) >= solve_obj.params.eval_mobility_ordering_limit {
+        // 子局面の評価値（相手から見た値なので小さいほどよい）に、相手の weighted mobility を
+        // 1 あたり EVAL_MOBILITY_WEIGHT 石として加点して並べる。
+        // キーの上位がスコア（負にならないようずらす）、下位 8 ビットが nexts の添字
+        const EVAL_MOBILITY_WEIGHT: i32 = 3;
+        let mut scores = [0i16; MAX_FFS_NEXT];
+        solve_obj
+            .ordering_evaluator
+            .eval_children(board, &nexts, &mut scores[..nexts.len()]);
+        let mobility_scale = EVAL_MOBILITY_WEIGHT * solve_obj.ordering_evaluator.score_scale() as i32;
+        for key in order.iter_mut() {
+            let idx = (*key & 0xff) as usize;
+            let weighted = weighted_mobility_from_bits(nexts[idx].1) as i32;
+            let score = scores[idx] as i32 + weighted * mobility_scale + 0x8000;
+            *key = ((score as u32) << 8) | idx as u32;
+        }
     }
     order.sort_unstable();
     let mut res = -(BOARD_SIZE as i8);
