@@ -67,6 +67,7 @@ fn solve_ffo<Eval: Evaluator>(
     index: &mut usize,
     solve_obj: &mut SolveObj<Eval>,
     workers: &[String],
+    num_threads: Option<usize>,
 ) -> Vec<Stat> {
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
@@ -89,7 +90,7 @@ fn solve_ffo<Eval: Evaluator>(
                     (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
                     false,
                     0,
-                    None,
+                    num_threads,
                 );
                 let end = start.elapsed();
                 let milli_seconds = end.as_millis() + 1; // ceil up, avoid zero-division
@@ -162,6 +163,7 @@ fn ffo_benchmark(matches: &ArgMatches) {
         Some(p) => p.cloned().collect::<Vec<String>>(),
         None => FFO_PROBLEM_SETS.iter().map(|s| s.to_string()).collect(),
     };
+    let num_threads = matches.get_one::<usize>("threads").copied();
     for set in &problem_sets {
         // 番号は問題セット名の先頭の数字から始める（例: "40-59" なら 40）
         let mut index: usize = set.split('-').next().unwrap().parse().unwrap();
@@ -170,6 +172,7 @@ fn ffo_benchmark(matches: &ArgMatches) {
             &mut index,
             &mut solve_obj,
             &worker_urls,
+            num_threads,
         ));
     }
     report_stats(&stats);
@@ -266,6 +269,13 @@ fn main() {
                         .help("Problem sets to solve (default: all)")
                         .action(ArgAction::Append)
                         .value_parser(FFO_PROBLEM_SETS),
+                )
+                .arg(
+                    Arg::new("threads")
+                        .short('t')
+                        .long("threads")
+                        .help("Number of search threads (default: number of logical CPUs)")
+                        .value_parser(value_parser!(usize)),
                 ),
         )
         .subcommand(
