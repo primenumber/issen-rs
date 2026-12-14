@@ -87,3 +87,28 @@ fn test_cluster_merges_same_board() {
     let entry = array.get(board, 0).unwrap();
     assert_eq!((entry.lower, entry.upper), (-4, 10));
 }
+
+#[test]
+fn test_cluster_alignment() {
+    assert_eq!(
+        std::mem::align_of::<Cluster<ResCache, RES_CACHE_SLOTS>>(),
+        128
+    );
+    assert_eq!(
+        std::mem::align_of::<Cluster<EvalCache, EVAL_CACHE_SLOTS>>(),
+        128
+    );
+    // 共有の置換表とスレッドごとの置換表（clone したものを含む）の確保先が 128 バイト境界にあること
+    let table = ResCacheTable::new(4, 1000);
+    for bucket in &table.arrays {
+        assert_eq!(bucket.lock().clusters.as_ptr() as usize % 128, 0);
+    }
+    let eval_table = EvalCacheTable::new(4, 1000);
+    for bucket in &eval_table.arrays {
+        assert_eq!(bucket.lock().clusters.as_ptr() as usize % 128, 0);
+    }
+    let local = LocalResCache::new(1000);
+    assert_eq!(local.clusters.as_ptr() as usize % 128, 0);
+    let cloned = local.clone();
+    assert_eq!(cloned.clusters.as_ptr() as usize % 128, 0);
+}
