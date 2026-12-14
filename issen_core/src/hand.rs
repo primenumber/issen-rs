@@ -67,6 +67,17 @@ impl PackedHand {
     }
 }
 
+impl PackedHand {
+    /// 置換表に詰めて入れるための 1 バイトの値
+    pub(crate) fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> PackedHand {
+        PackedHand(bits)
+    }
+}
+
 impl Default for PackedHand {
     fn default() -> Self {
         Self::none()

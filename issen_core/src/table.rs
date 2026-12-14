@@ -7,6 +7,7 @@ use crc64::Crc64;
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
 use std::io::Write;
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 pub trait CacheElement: Clone + Default {
     fn has_key(&self, board: Board) -> bool;
@@ -242,7 +243,152 @@ impl<T: CacheElement, const N: usize> CacheTable<T, N> {
 }
 
 pub type EvalCacheTable = CacheTable<EvalCache, EVAL_CACHE_SLOTS>;
-pub type ResCacheTable = CacheTable<ResCache, RES_CACHE_SLOTS>;
+
+impl ResCache {
+    // 局面以外の値を u64 1つに詰める
+    fn pack_data(&self) -> u64 {
+        (self.lower as u8 as u64)
+            | (self.upper as u8 as u64) << 8
+            | (self.best.to_bits() as u64) << 16
+            | (self.generation as u64) << 32
+    }
+
+    fn unpack(board: Board, data: u64) -> ResCache {
+        ResCache {
+            board,
+            lower: data as u8 as i8,
+            upper: (data >> 8) as u8 as i8,
+            generation: (data >> 32) as u32,
+            best: PackedHand::from_bits((data >> 16) as u8),
+        }
+    }
+}
+
+/// 共有置換表の 1 クラスタ（128 バイト）。エントリは u64 3つ（局面の2つとデータ）で、
+/// 余った 8 バイトに版番号を置く（seqlock）。版番号は書き込み中だけ奇数になる
+#[repr(C, align(128))]
+struct AtomicResCluster {
+    words: [AtomicU64; 3 * RES_CACHE_SLOTS],
+    sequence: AtomicU64,
+}
+
+impl AtomicResCluster {
+    #[inline]
+    fn load(&self, slot: usize) -> ResCache {
+        let player = self.words[3 * slot].load(Ordering::Relaxed);
+        let opponent = self.words[3 * slot + 1].load(Ordering::Relaxed);
+        let data = self.words[3 * slot + 2].load(Ordering::Relaxed);
+        ResCache::unpack(Board { player, opponent }, data)
+    }
+
+    #[inline]
+    fn store(&self, slot: usize, elem: &ResCache) {
+        self.words[3 * slot].store(elem.board.player, Ordering::Relaxed);
+        self.words[3 * slot + 1].store(elem.board.opponent, Ordering::Relaxed);
+        self.words[3 * slot + 2].store(elem.pack_data(), Ordering::Relaxed);
+    }
+
+    /// 全スロットを読む。書き込み中だったり、読んでいる間に書き換えられたりしたら None
+    #[inline]
+    fn snapshot(&self) -> Option<[ResCache; RES_CACHE_SLOTS]> {
+        let before = self.sequence.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let elems = std::array::from_fn(|slot| self.load(slot));
+        fence(Ordering::Acquire);
+        if self.sequence.load(Ordering::Relaxed) != before {
+            return None;
+        }
+        Some(elems)
+    }
+
+    /// 書き込みの権利を取る。他のスレッドが書き込み中なら待たずに諦めて None
+    #[inline]
+    fn try_lock(&self) -> Option<u64> {
+        let current = self.sequence.load(Ordering::Relaxed);
+        if current & 1 != 0 {
+            return None;
+        }
+        self.sequence
+            .compare_exchange(current, current + 1, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        fence(Ordering::Release);
+        Some(current)
+    }
+
+    #[inline]
+    fn unlock(&self, locked: u64) {
+        self.sequence.store(locked + 2, Ordering::Release);
+    }
+}
+
+/// 共有の完全読みの置換表。読み出しはロックを取らない（seqlock）。
+/// 読み出しは、書き込み中のクラスタや、読んでいる間に書き換えられたクラスタを見つからなかったものとして扱う。
+/// 書き込みは、同じクラスタを他のスレッドが書き込み中なら諦める。
+/// どちらも置換表の情報が減るだけで、書きかけの内容を読むことはないので、探索の結果は変わらない
+pub struct ResCacheTable {
+    clusters: Vec<AtomicResCluster>,
+}
+
+impl ResCacheTable {
+    /// エントリ数は `buckets` × `capacity_per_bucket`（バケットは分けない。設定の互換のための引数）
+    pub fn new(buckets: usize, capacity_per_bucket: usize) -> ResCacheTable {
+        let clusters = (buckets * capacity_per_bucket).div_ceil(RES_CACHE_SLOTS).max(1);
+        ResCacheTable {
+            clusters: (0..clusters)
+                .map(|_| AtomicResCluster {
+                    words: std::array::from_fn(|_| AtomicU64::new(0)),
+                    sequence: AtomicU64::new(0),
+                })
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn cluster(&self, board: Board) -> &AtomicResCluster {
+        let hash = (board.player.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ board.opponent.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31))
+        .wrapping_mul(0xff51_afd7_ed55_8ccd);
+        // hash を [0, clusters) に写す（剰余の代わりに上位ビットを使う）
+        let index = ((hash as u128 * self.clusters.len() as u128) >> 64) as usize;
+        unsafe { self.clusters.get_unchecked(index) }
+    }
+
+    pub fn get(&self, board: Board) -> Option<ResCache> {
+        self.cluster(board)
+            .snapshot()?
+            .into_iter()
+            .find(|elem| elem.has_key(board))
+    }
+
+    pub fn update(&self, new_elem: ResCache) {
+        let board = new_elem.board;
+        let cluster = self.cluster(board);
+        let Some(locked) = cluster.try_lock() else {
+            return;
+        };
+        let elems: [ResCache; RES_CACHE_SLOTS] = std::array::from_fn(|slot| cluster.load(slot));
+        if let Some(slot) = elems.iter().position(|elem| elem.has_key(board)) {
+            let mut merged = elems[slot].clone();
+            merged.merge(&new_elem);
+            cluster.store(slot, &merged);
+        } else {
+            // 置き換え方は Cluster::update と同じ
+            let (victim, elem) = elems
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, elem)| eviction_key(*elem))
+                .unwrap();
+            let (occupied, generation, empties) = eviction_key(elem);
+            if !occupied || new_elem.generation() > generation || popcnt(board.empty()) >= empties {
+                cluster.store(victim, &new_elem);
+            }
+        }
+        cluster.unlock(locked);
+    }
+}
+
 /// スレッドごとの完全読みの置換表
 pub type LocalResCache = CacheArray<ResCache, RES_CACHE_SLOTS>;
 
