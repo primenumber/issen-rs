@@ -73,15 +73,14 @@ fn static_order<Eval: Evaluator>(
         while remain != 0 {
             let pos = remain.trailing_zeros() as usize;
             remain = remain & (remain - 1);
-            if let Some(next) = board.play(pos) {
-                pass = false;
-                let (child_res, child_stat) = solve_inner(solve_obj, next, (-beta, -alpha), false);
-                res = max(res, -child_res);
-                stat.merge(child_stat);
-                alpha = max(alpha, res);
-                if alpha >= beta {
-                    return (res, stat);
-                }
+            let next = board.play_unchecked(pos);
+            pass = false;
+            let (child_res, child_stat) = solve_inner(solve_obj, next, (-beta, -alpha), false);
+            res = max(res, -child_res);
+            stat.merge(child_stat);
+            alpha = max(alpha, res);
+            if alpha >= beta {
+                return (res, stat);
             }
         }
     }

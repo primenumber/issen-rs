@@ -176,6 +176,7 @@ impl Board {
         flipped
     }
 
+    #[inline]
     pub fn flip_unchecked(&self, pos: usize) -> u64 {
         self.flip_simd(pos)
     }
@@ -221,6 +222,17 @@ impl Board {
             player: self.opponent ^ flip_bits,
             opponent: (self.player ^ flip_bits) | (1u64 << pos),
         })
+    }
+
+    /// 合法手 `pos` を打つ。`pos` が空きマスで、石を返せることは呼ぶ側が保証する
+    #[inline]
+    pub fn play_unchecked(&self, pos: usize) -> Board {
+        let flip_bits = self.flip_unchecked(pos);
+        debug_assert!(((self.empty() >> pos) & 1) == 1 && flip_bits != 0);
+        Board {
+            player: self.opponent ^ flip_bits,
+            opponent: (self.player ^ flip_bits) | (1u64 << pos),
+        }
     }
 
     pub fn play_hand(&self, hand: Hand) -> Option<Board> {
@@ -279,6 +291,7 @@ impl Board {
         res & self.empty()
     }
 
+    #[inline]
     pub fn mobility_bits(&self) -> u64 {
         self.mobility_bits_simd()
     }
@@ -297,6 +310,7 @@ impl Board {
         result
     }
 
+    #[inline]
     pub fn next_iter(&self) -> PlayIterator {
         let e = self.empty();
         let remain = if popcnt(e) > 4 {
@@ -603,11 +617,18 @@ impl FromStr for BoardWithColor {
 impl Iterator for PlayIterator {
     type Item = (Board, Hand);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        // remain は着手可能位置か空きマスの部分集合なので、空きマスかどうかの確認は要らない
         while self.remain != 0 {
             let pos = self.remain.trailing_zeros() as usize;
             self.remain &= self.remain - 1;
-            if let Some(next) = self.board.play(pos) {
+            let flip_bits = self.board.flip_unchecked(pos);
+            if flip_bits != 0 {
+                let next = Board {
+                    player: self.board.opponent ^ flip_bits,
+                    opponent: (self.board.player ^ flip_bits) | (1u64 << pos),
+                };
                 return Some((next, Hand::Play(pos)));
             }
         }
