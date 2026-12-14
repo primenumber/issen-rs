@@ -37,3 +37,100 @@ fn bench_eval(b: &mut Bencher) {
             .sum::<i32>()
     });
 }
+
+// 重みの元データから、各パターンの8つの対称形を1マスずつ読んで評価値を計算する（参照実装）
+fn reference_eval(folded: &FoldedEvaluator, board: Board) -> i16 {
+    let start = *folded.config.stones_range.start();
+    let end = *folded.config.stones_range.end();
+    let stones = (BOARD_SIZE as i8 - popcnt(board.empty())).clamp(start, end);
+    let table = &folded.weights[(stones - start) as usize];
+    let mut score = table.constant_score;
+    if stones % 2 == 1 {
+        score += table.parity_score;
+    }
+    score += table.p_mobility_score * popcnt(board.mobility_bits()) as i16;
+    score += table.o_mobility_score * popcnt(board.pass_unchecked().mobility_bits()) as i16;
+    let mut pattern_score = 0i32;
+    for pattern in table.pattern_tables.iter() {
+        let cells: Vec<u64> = (0..BOARD_SIZE as u64)
+            .filter(|&c| (pattern.mask >> c) & 1 == 1)
+            .map(|c| 1u64 << c)
+            .collect();
+        for op in SquareGroup::all_elements() {
+            let mut index = 0;
+            let mut pow = 1;
+            for &cell in cells.iter() {
+                let square = op.apply(cell);
+                if board.player & square != 0 {
+                    index += pow;
+                } else if board.opponent & square != 0 {
+                    index += 2 * pow;
+                }
+                pow *= 3;
+            }
+            pattern_score += pattern.weights[index] as i32;
+        }
+    }
+    PatternLinearEvaluator::smooth_val(score as i32 + pattern_score)
+}
+
+// 盤面の列: ストレステストの局面と、それらから決まった手順で打ち進めた局面（序盤から終盤まで）
+fn eval_test_boards() -> Vec<Board> {
+    let mut boards = Vec::new();
+    for (start, _) in load_stress_test_set() {
+        boards.push(start);
+        boards.push(start.flip_diag());
+    }
+    let mut board = Board {
+        player: 0x0000_0008_1000_0000,
+        opponent: 0x0000_0010_0800_0000,
+    };
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for _ in 0..200 {
+        loop {
+            boards.push(board);
+            let moves = board.mobility_bits();
+            if moves == 0 {
+                match board.pass() {
+                    Some(passed) if passed.mobility_bits() != 0 => {
+                        board = passed;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let n = seed % popcnt(moves) as u64;
+            let pos = (1u64 << n).pdep(moves).trailing_zeros() as usize;
+            board = board.play(pos).unwrap();
+        }
+        board = Board {
+            player: 0x0000_0008_1000_0000,
+            opponent: 0x0000_0010_0800_0000,
+        };
+    }
+    boards
+}
+
+#[test]
+fn test_eval_matches_reference() {
+    let path = workspace_path("table-220710");
+    let folded = FoldedEvaluator::load(&path).unwrap();
+    let evaluator = PatternLinearEvaluator::load(&path).unwrap();
+    let boards = eval_test_boards();
+    assert!(boards.len() > 10000);
+    for board in boards {
+        assert_eq!(
+            evaluator.eval(board),
+            reference_eval(&folded, board),
+            "{:?}",
+            board
+        );
+        assert_eq!(
+            evaluator.eval_with_mobility(board, board.mobility_bits()),
+            evaluator.eval(board)
+        );
+    }
+}

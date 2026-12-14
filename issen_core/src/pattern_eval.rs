@@ -323,9 +323,37 @@ impl PatternPermutation {
     }
 }
 
+// pext の順（mask のビットの昇順）にインデックスを数えた重みテーブル `weights` を、
+// `cells` の順（k 番目のマスが 3^k の桁）に数えたものに並べ替える
+fn reorder_weights(weights: &[i16], mask: u64, cells: &[u64]) -> Vec<i16> {
+    // cells[k] が pext の順で何桁目かを表す 3 のべき
+    let pext_pows: Vec<usize> = cells
+        .iter()
+        .map(|&cell| pow3(popcnt(mask & (cell - 1))))
+        .collect();
+    let mut result = vec![0; weights.len()];
+    let mut digits = vec![0usize; cells.len()];
+    let mut pext_index = 0;
+    for value in result.iter_mut() {
+        *value = weights[pext_index];
+        // cells の順のインデックスを1増やし、pext の順のインデックスを合わせて更新する
+        for (digit, &pow) in digits.iter_mut().zip(pext_pows.iter()) {
+            if *digit < 2 {
+                *digit += 1;
+                pext_index += pow;
+                break;
+            }
+            *digit = 0;
+            pext_index -= 2 * pow;
+        }
+    }
+    result
+}
+
 struct Parameters {
     pattern_weights: Vec<i16>,
-    patterns: Vec<u64>,
+    // パターンの対称形ごとの、インデックスの各桁に対応するマス（1ビットの u64。k 番目が 3^k の桁）
+    cell_orders: Vec<Vec<u64>>,
     offsets: Vec<u32>,
     p_mobility_score: i16,
     o_mobility_score: i16,
@@ -334,30 +362,55 @@ struct Parameters {
 }
 
 impl Parameters {
+    // 盤面上の対称形ごとに重みテーブルを作る。
+    // 対称形のインデックスは、元のパターンのマスを対称変換で写した順に数える（cell_orders）。
+    // こう数えると、同じパターンの対称形どうしはたいてい同じ重みテーブルになるので、
+    // 中身が一致するテーブルは1つにまとめて共有する。テーブルが小さくなり、評価時のキャッシュミスが減る
     fn new(table: &WeightTable) -> Option<Parameters> {
-        let mut v: Vec<PatternWeightTable> = Vec::new();
-        for table in table.pattern_tables.iter() {
-            let perm = PatternPermutation::permute_indices(table.mask);
-            v.extend(perm.expand_weights_with_compaction(&table.weights));
-        }
-        let mut pattern_weights = Vec::new();
-        let mut patterns = Vec::new();
+        let mut pattern_weights: Vec<i16> = Vec::new();
+        let mut cell_orders = Vec::new();
         let mut offsets = Vec::new();
-        let mut offset = 0;
-        for table in v {
-            offsets.push(offset as u32);
-            offset += table.weights.len();
-            pattern_weights.extend(table.weights);
-            patterns.push(table.mask);
+        for base in table.pattern_tables.iter() {
+            let base_cells: Vec<u64> = (0..BOARD_SIZE)
+                .filter(|&c| (base.mask >> c) & 1 == 1)
+                .map(|c| 1u64 << c)
+                .collect();
+            let perm = PatternPermutation::permute_indices(base.mask);
+            // このパターンについて格納したテーブルの先頭位置
+            let mut stored_offsets: Vec<usize> = Vec::new();
+            for instance in perm.expand_weights_with_compaction(&base.weights) {
+                let op = SquareGroup::all_elements()
+                    .into_iter()
+                    .find(|op| op.apply(base.mask) == instance.mask)?;
+                let cells: Vec<u64> = base_cells.iter().map(|&cell| op.apply(cell)).collect();
+                let weights = reorder_weights(&instance.weights, instance.mask, &cells);
+                let len = weights.len();
+                let offset = match stored_offsets
+                    .iter()
+                    .copied()
+                    .find(|&o| pattern_weights[o..(o + len)] == weights[..])
+                {
+                    Some(o) => o,
+                    None => {
+                        let o = pattern_weights.len();
+                        pattern_weights.extend(&weights);
+                        stored_offsets.push(o);
+                        o
+                    }
+                };
+                offsets.push(offset as u32);
+                cell_orders.push(cells);
+            }
         }
         // padding for vectorization
+        let offset = pattern_weights.len();
         pattern_weights.push(0);
         while offsets.len() % 16 != 0 {
             offsets.push(offset as u32);
         }
         Some(Parameters {
             pattern_weights,
-            patterns,
+            cell_orders,
             offsets,
             p_mobility_score: table.p_mobility_score,
             o_mobility_score: table.o_mobility_score,
@@ -384,15 +437,23 @@ struct IndicesVectorizer<const W: usize> {
 }
 
 impl<const W: usize> IndicesVectorizer<W> {
-    fn new(patterns: &[u64]) -> Self {
+    // cell_orders: パターンの対称形ごとの、インデックスの各桁に対応するマス（Parameters::cell_orders）
+    fn new(cell_orders: &[Vec<u64>]) -> Self {
         let chunk_count = (64 + W - 1) / W;
         let mut indices = Vec::new();
         for chunk_idx in 0..chunk_count {
             let shift = chunk_idx * W;
-            for bits in 0..(1 << W) {
+            for bits in 0..(1u64 << W) {
                 let chunk_bits = bits << shift;
-                for &pattern in patterns {
-                    let index = BASE_2_TO_3[chunk_bits.pext(pattern) as usize];
+                for cells in cell_orders {
+                    let mut index = 0;
+                    let mut pow = 1;
+                    for &cell in cells {
+                        if chunk_bits & cell != 0 {
+                            index += pow;
+                        }
+                        pow *= 3;
+                    }
                     indices.push(index as u16);
                 }
                 while indices.len() % INDICES_VECTORIZER_VECTOR_ELEMENTS != 0 {
@@ -467,7 +528,10 @@ impl PatternLinearEvaluator {
             })
             .collect();
 
-        let vectorizer = IndicesVectorizer::<INDICES_VECTORIZER_PACK_SIZE>::new(&params.first().unwrap().patterns);
+        let cell_orders = &params.first().unwrap().cell_orders;
+        // インデックスの計算は全ステージで共通なので、マスの順も全ステージで同じでなければならない
+        assert!(params.iter().all(|param| param.cell_orders == *cell_orders));
+        let vectorizer = IndicesVectorizer::<INDICES_VECTORIZER_PACK_SIZE>::new(cell_orders);
 
         Self {
             stones_range: folded.config.stones_range.clone(),
