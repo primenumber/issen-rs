@@ -55,6 +55,24 @@ pub struct SolveObj<Eval: Evaluator> {
     pub params: SearchParams,
     pub cache_generation: u32,
     pub local_cache_generation: u32,
+    // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
+    // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
+    // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
+    ordering_searcher: Searcher<Eval>,
+}
+
+fn make_ordering_searcher<Eval: Evaluator>(
+    evaluator: &Arc<Eval>,
+    eval_cache: &Arc<EvalCacheTable>,
+    cache_generation: u32,
+) -> Searcher<Eval> {
+    Searcher {
+        evaluator: evaluator.clone(),
+        cache: eval_cache.clone(),
+        timer: None,
+        node_count: 0,
+        cache_generation,
+    }
 }
 
 impl<Eval: Evaluator> Clone for SolveObj<Eval> {
@@ -68,6 +86,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             params: self.params.clone(),
             cache_generation: self.cache_generation.clone(),
             local_cache_generation: self.local_cache_generation.clone(),
+            ordering_searcher: self.ordering_searcher.clone(),
         }
     }
 }
@@ -80,6 +99,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
         params: SearchParams,
         cache_generation: u32,
     ) -> SolveObj<Eval> {
+        let ordering_searcher = make_ordering_searcher(&evaluator, &eval_cache, cache_generation);
         SolveObj {
             res_cache,
             eval_cache,
@@ -89,6 +109,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             params,
             cache_generation,
             local_cache_generation: 0,
+            ordering_searcher,
         }
     }
 }
@@ -249,6 +270,19 @@ pub fn move_ordering_impl<Eval: Evaluator>(
     let max_depth = calc_max_depth(rem);
     let min_depth = (max_depth - 3).max(0);
     let mut tmp = ArrayVec::<_, MAX_NEXT_COUNT>::new();
+    // evaluator と eval_cache は pub なので、差し替えられていたら作り直す（ptr_eq は参照カウントに触れない）
+    if !Arc::ptr_eq(&solve_obj.ordering_searcher.evaluator, &solve_obj.evaluator)
+        || !Arc::ptr_eq(&solve_obj.ordering_searcher.cache, &solve_obj.eval_cache)
+    {
+        solve_obj.ordering_searcher = make_ordering_searcher(
+            &solve_obj.evaluator,
+            &solve_obj.eval_cache,
+            solve_obj.cache_generation,
+        );
+    }
+    solve_obj.ordering_searcher.cache_generation = solve_obj.cache_generation;
+    let score_min = solve_obj.evaluator.score_min();
+    let score_max = solve_obj.evaluator.score_max();
     for think_depth in min_depth..=max_depth {
         tmp.clear();
         for &(_score, pos, next) in nexts.iter() {
@@ -260,18 +294,12 @@ pub fn move_ordering_impl<Eval: Evaluator>(
             } else {
                 mobility_score * solve_obj.evaluator.score_scale() / 4
             };
-            let mut searcher = Searcher {
-                evaluator: solve_obj.evaluator.clone(),
-                cache: solve_obj.eval_cache.clone(),
-                timer: None,
-                node_count: 0,
-                cache_generation: solve_obj.cache_generation,
-            };
-            let score = searcher
+            let score = solve_obj
+                .ordering_searcher
                 .think(
                     next,
-                    solve_obj.evaluator.score_min(),
-                    solve_obj.evaluator.score_max(),
+                    score_min,
+                    score_max,
                     false,
                     think_depth as i32 * DEPTH_SCALE,
                 )

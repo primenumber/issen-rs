@@ -131,7 +131,7 @@ fn simplified_abdada_intro<Eval: Evaluator>(
     let (res, best) = simplified_abdada_body(ctx, board, (alpha, beta), passed, depth)?;
     if rem >= ctx.solve_obj.params.res_cache_limit {
         update_table(
-            ctx.solve_obj.res_cache.clone(),
+            &ctx.solve_obj.res_cache,
             ctx.solve_obj.cache_generation,
             board,
             res,

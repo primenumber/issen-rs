@@ -244,7 +244,7 @@ pub fn solve_inner<Eval: Evaluator>(
             };
             let (res, stat) = fastest_first(solve_obj, board, (alpha, beta), passed);
             update_table(
-                solve_obj.res_cache.clone(),
+                &solve_obj.res_cache,
                 solve_obj.cache_generation,
                 board,
                 res,
@@ -261,7 +261,7 @@ pub fn solve_inner<Eval: Evaluator>(
             let (res, best, stat) = move_ordering_by_eval(solve_obj, board, (alpha, beta), passed, old_best);
             if rem >= solve_obj.params.res_cache_limit {
                 update_table(
-                    solve_obj.res_cache.clone(),
+                    &solve_obj.res_cache,
                     solve_obj.cache_generation,
                     board,
                     res,

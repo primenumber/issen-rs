@@ -2,10 +2,9 @@ use crate::bits::*;
 use crate::board::*;
 use crate::hand::*;
 use crc64::Crc64;
+use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
 use std::io::Write;
-use std::sync::Arc;
-use crossbeam_utils::CachePadded;
 
 pub trait CacheElement: Clone + Default {
     fn has_key(&self, board: Board) -> bool;
@@ -225,7 +224,7 @@ pub fn make_record(
 }
 
 pub fn update_table(
-    res_cache: Arc<ResCacheTable>,
+    res_cache: &ResCacheTable,
     cache_generation: u32,
     board: Board,
     res: i8,
