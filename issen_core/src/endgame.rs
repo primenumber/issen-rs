@@ -4,6 +4,7 @@ use crate::bits::*;
 use crate::board::*;
 use crate::eval::*;
 use crate::hand::*;
+use crate::last_cache::*;
 use crate::search::*;
 use crate::table::*;
 use arrayvec::ArrayVec;
@@ -17,6 +18,54 @@ fn near_leaf<Eval: Evaluator>(solve_obj: &mut SolveObj<Eval>, board: Board, stat
     let (score, node_count) = solve_obj.last_cache.solve_last(board);
     stat.node_count += node_count;
     score
+}
+
+// 空きマスが少ない局面（naive の範囲）の探索。空きマス数 rem を引数で受け取り、
+// solve_inner_impl を経由せずに自分自身を呼ぶ。手の順序は naive と同じ
+fn solve_small(
+    last_cache: &LastCache,
+    board: Board,
+    (mut alpha, beta): (i8, i8),
+    passed: bool,
+    rem: u32,
+    stat: &mut SolveStat,
+) -> i8 {
+    if rem == 1 {
+        let (score, node_count) = last_cache.solve_last(board);
+        stat.node_count += node_count;
+        return score;
+    }
+    stat.node_count += 1;
+    let mut res = -(BOARD_SIZE as i8);
+    let mut pass = true;
+    let mut remain = board.empty();
+    while remain != 0 {
+        let pos = remain.trailing_zeros() as usize;
+        remain &= remain - 1;
+        let flip_bits = board.flip_unchecked(pos);
+        if flip_bits == 0 {
+            continue;
+        }
+        let next = Board {
+            player: board.opponent ^ flip_bits,
+            opponent: (board.player ^ flip_bits) | (1u64 << pos),
+        };
+        pass = false;
+        let child_res = solve_small(last_cache, next, (-beta, -alpha), false, rem - 1, stat);
+        res = max(res, -child_res);
+        alpha = max(alpha, res);
+        if alpha >= beta {
+            return res;
+        }
+    }
+    if pass {
+        if passed {
+            return board.score();
+        }
+        let passed_board = board.pass_unchecked();
+        return -solve_small(last_cache, passed_board, (-beta, -alpha), true, rem, stat);
+    }
+    res
 }
 
 fn naive<Eval: Evaluator>(
@@ -286,6 +335,15 @@ fn solve_inner_impl<Eval: Evaluator>(
         board.score()
     } else if rem == 1 {
         near_leaf(solve_obj, board, stat)
+    } else if rem < solve_obj.params.static_ordering_limit && rem <= 4 {
+        solve_small(
+            &solve_obj.last_cache,
+            board,
+            (alpha, beta),
+            passed,
+            rem as u32,
+            stat,
+        )
     } else if rem < solve_obj.params.static_ordering_limit {
         naive(solve_obj, board, (alpha, beta), passed, stat)
     } else if rem < solve_obj.params.ffs_ordering_limit {
