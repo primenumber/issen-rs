@@ -1,9 +1,3 @@
-use crate::engine::board::*;
-use crate::engine::endgame::*;
-use crate::engine::eval::*;
-use crate::engine::pattern_eval::*;
-use crate::engine::search::*;
-use crate::engine::table::*;
 use clap::ArgMatches;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -11,6 +5,12 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
+use issen_core::board::*;
+use issen_core::endgame::*;
+use issen_core::eval::*;
+use issen_core::pattern_eval::*;
+use issen_core::search::*;
+use issen_core::table::*;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -50,6 +50,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,
         eval_ordering_limit: 15,
+        eval_mobility_ordering_limit: 13,
         res_cache_limit: 12,
         local_res_cache_limit: 9,
         stability_cut_limit: 8,

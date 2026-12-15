@@ -1,14 +1,14 @@
 use crate::book::*;
-use crate::engine::bits::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::pattern_eval::*;
-use crate::engine::search::*;
-use crate::engine::table::*;
-use crate::engine::think::*;
-use crate::setup::*;
 use clap::ArgMatches;
+use issen_core::bits::*;
+use issen_core::board::*;
+use issen_core::eval::*;
+use issen_core::hand::*;
+use issen_core::pattern_eval::*;
+use issen_core::search::*;
+use issen_core::setup::*;
+use issen_core::table::*;
+use issen_core::think::*;
 use rand::prelude::*;
 use rayon::prelude::*;
 use std::fs::File;
@@ -294,6 +294,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,
         eval_ordering_limit: 15,
+        eval_mobility_ordering_limit: 13,
         res_cache_limit: 12,
         local_res_cache_limit: 9,
         stability_cut_limit: 8,

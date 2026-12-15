@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::board::*;
+use crate::bits::*;
+use crate::board::*;
 
 pub struct LastCache {
     table: [(i8, i8); 4096],

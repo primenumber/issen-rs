@@ -1,6 +1,6 @@
 extern crate test;
 use super::*;
-use crate::setup::*;
+use crate::test_util::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use test::Bencher;
@@ -14,7 +14,7 @@ fn test_lookup_result() {
         lower: -24,
         upper: 16,
         generation: 3,
-        best: Some(Hand::Play(0)),
+        best: Some(Hand::Play(0)).into(),
     };
     // [alpha, beta] is contained in [lower, upper]
     {
@@ -23,7 +23,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, -12);
         assert_eq!(beta, 4);
@@ -35,7 +35,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, res_cache.lower);
         assert_eq!(beta, res_cache.upper);
@@ -47,7 +47,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, res_cache.lower);
         assert_eq!(beta, 8);
@@ -59,7 +59,7 @@ fn test_lookup_result() {
         let result = make_lookup_result(Some(res_cache.clone()), (&mut alpha, &mut beta));
         assert_eq!(
             result,
-            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best)
+            CacheLookupResult::NoCut(res_cache.lower, res_cache.upper, res_cache.best.unpack())
         );
         assert_eq!(alpha, -6);
         assert_eq!(beta, res_cache.upper);
@@ -119,7 +119,7 @@ fn test_lookup_result() {
             lower: 16,
             upper: 16,
             generation: 3,
-            best: Some(Hand::Play(0)),
+            best: Some(Hand::Play(0)).into(),
         };
         let mut alpha = -38;
         let mut beta = 30;
@@ -131,7 +131,7 @@ fn test_lookup_result() {
 }
 
 fn load_stress_test_set() -> Vec<(Board, i8)> {
-    let name = "problem/stress_test_54_1k.b81r";
+    let name = workspace_path("problem/stress_test_54_1k.b81r");
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
     let mut dataset = Vec::new();
@@ -152,13 +152,13 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 
 #[bench]
 fn bench_move_ordering(b: &mut Bencher) {
-    let solve_obj = setup_default();
+    // SolveObj の複製はスレッドごとの置換表を作り直すので重い。並べ替えだけを測るよう、複製せずに使い回す
+    let mut obj = setup_for_test();
     let dataset = load_stress_test_set();
 
     b.iter(|| {
         let mut sum = 0;
         for &(board, _desired) in dataset.iter() {
-            let mut obj = solve_obj.clone();
             let nexts = move_ordering_impl(&mut obj, board, None);
             sum += nexts.len();
         }

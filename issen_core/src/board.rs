@@ -1,9 +1,8 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::hand::*;
+use crate::bits::*;
+use crate::hand::*;
 use anyhow::Result;
-use clap::ArgMatches;
 #[cfg(target_feature = "neon")]
 use std::arch::aarch64::*;
 use std::cmp::min;
@@ -177,6 +176,7 @@ impl Board {
         flipped
     }
 
+    #[inline]
     pub fn flip_unchecked(&self, pos: usize) -> u64 {
         self.flip_simd(pos)
     }
@@ -222,6 +222,17 @@ impl Board {
             player: self.opponent ^ flip_bits,
             opponent: (self.player ^ flip_bits) | (1u64 << pos),
         })
+    }
+
+    /// 合法手 `pos` を打つ。`pos` が空きマスで、石を返せることは呼ぶ側が保証する
+    #[inline]
+    pub fn play_unchecked(&self, pos: usize) -> Board {
+        let flip_bits = self.flip_unchecked(pos);
+        debug_assert!(((self.empty() >> pos) & 1) == 1 && flip_bits != 0);
+        Board {
+            player: self.opponent ^ flip_bits,
+            opponent: (self.player ^ flip_bits) | (1u64 << pos),
+        }
     }
 
     pub fn play_hand(&self, hand: Hand) -> Option<Board> {
@@ -280,6 +291,7 @@ impl Board {
         res & self.empty()
     }
 
+    #[inline]
     pub fn mobility_bits(&self) -> u64 {
         self.mobility_bits_simd()
     }
@@ -298,6 +310,7 @@ impl Board {
         result
     }
 
+    #[inline]
     pub fn next_iter(&self) -> PlayIterator {
         let e = self.empty();
         let remain = if popcnt(e) > 4 {
@@ -308,6 +321,16 @@ impl Board {
         PlayIterator {
             board: *self,
             remain,
+        }
+    }
+
+    /// 着手可能位置 `mobility`（`self.mobility_bits()` の値）が分かっているときの `next_iter`
+    #[inline]
+    pub fn next_iter_with_mobility(&self, mobility: u64) -> PlayIterator {
+        debug_assert_eq!(mobility, self.mobility_bits());
+        PlayIterator {
+            board: *self,
+            remain: mobility,
         }
     }
 
@@ -604,11 +627,18 @@ impl FromStr for BoardWithColor {
 impl Iterator for PlayIterator {
     type Item = (Board, Hand);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        // remain は着手可能位置か空きマスの部分集合なので、空きマスかどうかの確認は要らない
         while self.remain != 0 {
             let pos = self.remain.trailing_zeros() as usize;
             self.remain &= self.remain - 1;
-            if let Some(next) = self.board.play(pos) {
+            let flip_bits = self.board.flip_unchecked(pos);
+            if flip_bits != 0 {
+                let next = Board {
+                    player: self.board.opponent ^ flip_bits,
+                    opponent: (self.board.player ^ flip_bits) | (1u64 << pos),
+                };
                 return Some((next, Hand::Play(pos)));
             }
         }
@@ -643,9 +673,13 @@ impl fmt::Display for BoardWithColor {
 }
 
 pub fn weighted_mobility(board: &Board) -> i8 {
-    let b = board.mobility_bits();
+    weighted_mobility_from_bits(board.mobility_bits())
+}
+
+/// 着手可能位置 `mobility_bits` から `weighted_mobility` を計算する（隅を2倍に数える）
+pub fn weighted_mobility_from_bits(mobility_bits: u64) -> i8 {
     let corner = 0x8100000000000081u64;
-    popcnt(b) + popcnt(b & corner)
+    popcnt(mobility_bits) + popcnt(mobility_bits & corner)
 }
 
 const fn stable_bits_8(board: Board, passed: bool, memo: &[Option<u64>]) -> u64 {
@@ -677,16 +711,6 @@ const fn stable_bits_8(board: Board, passed: bool, memo: &[Option<u64>]) -> u64 
         //memo[index] = Some(res);
     }
     res
-}
-
-pub fn parse_board(matches: &ArgMatches) {
-    let s = matches.get_one::<String>("str").unwrap();
-
-    let data: Vec<&str> = s.split(' ').collect();
-    let player = u64::from_str_radix(data[0], 16).unwrap();
-    let opponent = u64::from_str_radix(data[1], 16).unwrap();
-    let board = Board { player, opponent };
-    println!("{}", board);
 }
 
 const STABLE: [u64; 6561] = {

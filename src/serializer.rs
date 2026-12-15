@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod test;
-use crate::engine::bits::*;
-use crate::engine::board::*;
 use clap::ArgMatches;
+use issen_core::bits::*;
+use issen_core::board::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 

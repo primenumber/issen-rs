@@ -1,5 +1,6 @@
 extern crate test;
 use super::*;
+use crate::test_util::*;
 use rand::{RngExt, SeedableRng};
 use rand::rngs::SmallRng;
 use std::fs::File;
@@ -306,7 +307,7 @@ fn test_iszero() {
 }
 
 fn load_stress_test_set() -> Vec<(Board, i8)> {
-    let name = "problem/stress_test_54_1k.b81r";
+    let name = workspace_path("problem/stress_test_54_1k.b81r");
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
     let mut dataset = Vec::new();

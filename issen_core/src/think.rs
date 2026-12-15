@@ -1,7 +1,8 @@
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::hand::*;
-use crate::engine::table::*;
+use crate::board::*;
+use crate::eval::*;
+use crate::hand::*;
+use crate::table::*;
+use arrayvec::ArrayVec;
 use std::cmp::max;
 use std::sync::Arc;
 use std::thread;
@@ -50,6 +51,11 @@ impl<Eval: Evaluator> Searcher<Eval> {
         passed: bool,
         depth: i32,
     ) -> Option<(i16, Hand)> {
+        if depth <= DEPTH_SCALE {
+            if let Some(result) = self.think_leaf_parent(board, alpha, beta) {
+                return Some(result);
+            }
+        }
         let mut res = self.evaluator.score_min() - 1;
         let mut best = None;
         for (i, (next, pos)) in board.next_iter().enumerate() {
@@ -103,6 +109,45 @@ impl<Eval: Evaluator> Searcher<Eval> {
         Some((res, best.unwrap()))
     }
 
+    // 子局面がすべて葉（深さ 0 で評価値を返すだけ）の局面を、think_naive と同じ手順で探索する。
+    // 葉の値は探索窓によらないので、子局面をまとめて親局面からの差分で評価してから、
+    // think_naive と同じ順序で値を比べる（枝刈りされる手まで評価するが、返す値と手は同じ）。
+    // 打てる手が無ければ None を返す
+    fn think_leaf_parent(&mut self, board: Board, mut alpha: i16, beta: i16) -> Option<(i16, Hand)> {
+        const MAX_NEXT_COUNT: usize = 32;
+        let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
+        let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
+        for (next, pos) in board.next_iter() {
+            children.push((next, next.mobility_bits()));
+            hands.push(pos);
+        }
+        if children.is_empty() {
+            return None;
+        }
+        self.node_count += children.len();
+        let mut scores = [0i16; MAX_NEXT_COUNT];
+        self.evaluator
+            .eval_children(board, &children, &mut scores[..children.len()]);
+        let mut res = -scores[0];
+        let mut best = hands[0];
+        if res >= beta {
+            return Some((res, best));
+        }
+        alpha = max(alpha, res);
+        for (&score, &pos) in scores[1..children.len()].iter().zip(hands[1..].iter()) {
+            let tmp = -score;
+            if tmp > res {
+                res = tmp;
+                best = pos;
+            }
+            if res >= beta {
+                return Some((res, best));
+            }
+            alpha = max(alpha, res);
+        }
+        Some((res, best))
+    }
+
     fn think_impl(
         &mut self,
         board: Board,
@@ -112,31 +157,39 @@ impl<Eval: Evaluator> Searcher<Eval> {
         old_best: Option<Hand>,
         depth: i32,
     ) -> Option<(i16, Hand)> {
-        let mut v = Vec::with_capacity(16);
+        const MAX_NEXT_COUNT: usize = 32;
+        let use_eval_depth = 4;
+        // 子局面とその着手可能位置
+        let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
+        let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
         for (next, pos) in board.next_iter() {
-            let use_eval_depth = 4;
+            children.push((next, next.mobility_bits()));
+            hands.push(pos);
+        }
+        let mut eval_scores = [0i16; MAX_NEXT_COUNT];
+        if depth >= use_eval_depth * DEPTH_SCALE {
+            self.evaluator
+                .eval_children(board, &children, &mut eval_scores[..children.len()]);
+        }
+        let mut v = ArrayVec::<_, MAX_NEXT_COUNT>::new();
+        for ((&(next, next_mobility), &pos), &eval_score) in children.iter().zip(hands.iter()).zip(eval_scores.iter()) {
             let bonus = if Some(pos) == old_best {
                 -16 * self.evaluator.score_scale()
             } else {
                 0
             };
-            let eval_score = if depth < use_eval_depth * DEPTH_SCALE {
-                0
-            } else {
-                self.evaluator.eval(next)
-            };
+            let weighted_mobility = weighted_mobility_from_bits(next_mobility);
             v.push((
                 next,
                 pos,
-                bonus + weighted_mobility(&next) as i16 * self.evaluator.score_scale() + eval_score as i16,
+                bonus + weighted_mobility as i16 * self.evaluator.score_scale() + eval_score,
                 eval_score,
-                0,
             ));
         }
-        v.sort_by(|a, b| (a.2, a.3, a.4).cmp(&(b.2, b.3, b.4)));
+        v.sort_by(|a, b| (a.2, a.3).cmp(&(b.2, b.3)));
         let mut res = self.evaluator.score_min();
         let mut best = None;
-        for (i, &(next, pos, _, eval_score, _)) in v.iter().enumerate() {
+        for (i, &(next, pos, _, eval_score)) in v.iter().enumerate() {
             if i == 0 {
                 res = -self
                     .think(next, -beta, -alpha, false, depth - DEPTH_SCALE)?
@@ -221,12 +274,12 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 match self.cache.get(board) {
                     Some(entry) => {
                         if entry.depth >= depth {
-                            (entry.lower, entry.upper, entry.best)
+                            (entry.lower, entry.upper, entry.best.unpack())
                         } else {
                             (
                                 self.evaluator.score_min(),
                                 self.evaluator.score_max(),
-                                entry.best,
+                                entry.best.unpack(),
                             )
                         }
                     }
@@ -258,8 +311,8 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     lower: range.0,
                     upper: range.1,
                     generation: self.cache_generation,
-                    best: Some(best),
                     depth,
+                    best: Some(best).into(),
                 };
                 self.cache.update(entry);
             }

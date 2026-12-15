@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod test;
-use crate::engine::board::*;
-use crate::engine::hand::*;
 use anyhow::Result;
+use issen_core::board::*;
+use issen_core::hand::*;
 use std::fmt::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};

@@ -1,13 +1,13 @@
 extern crate test;
 use super::*;
-use crate::setup::*;
+use crate::test_util::*;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use test::Bencher;
 
 fn load_stress_test_set() -> Vec<(Board, i8)> {
-    let name = "problem/stress_test_54_1k.b81r";
+    let name = workspace_path("problem/stress_test_54_1k.b81r");
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
     let mut dataset = Vec::new();
@@ -28,7 +28,7 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 
 #[test]
 fn test_solve_inner() {
-    let solve_obj = setup_default();
+    let solve_obj = setup_for_test();
     let dataset = load_stress_test_set();
 
     for &(board, desired) in dataset.iter() {
@@ -45,7 +45,7 @@ fn test_solve_inner() {
 
 #[bench]
 fn bench_solve_inner(b: &mut Bencher) {
-    let solve_obj = setup_default();
+    let solve_obj = setup_for_test();
     let dataset = load_stress_test_set();
 
     b.iter(|| {
@@ -63,7 +63,7 @@ fn bench_solve_inner(b: &mut Bencher) {
 
 #[bench]
 fn bench_solve_inner_parallel(b: &mut Bencher) {
-    let solve_obj = setup_default();
+    let solve_obj = setup_for_test();
     let dataset = load_stress_test_set();
 
     b.iter(|| {

@@ -1,31 +1,29 @@
-#![feature(portable_simd)]
-#![feature(test)]
+#![cfg_attr(test, feature(test))]
 mod book;
 mod compression;
-mod engine;
 mod play;
 mod record;
 mod remote;
 mod serializer;
-mod setup;
 mod sparse_mat;
 mod train;
 
 use crate::book::*;
 use crate::compression::*;
-use crate::engine::board::*;
-use crate::engine::eval::*;
-use crate::engine::search::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::serializer::*;
-use crate::setup::*;
 use crate::train::*;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
+use issen_core::board::*;
+use issen_core::eval::*;
+use issen_core::search::*;
+use issen_core::setup::*;
 use reqwest::Client;
 use std::fs::File;
 use std::io::prelude::*;
 use std::io::BufReader;
+use std::path::Path;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -70,6 +68,7 @@ fn solve_ffo<Eval: Evaluator>(
     index: &mut usize,
     solve_obj: &mut SolveObj<Eval>,
     workers: &[String],
+    num_threads: Option<usize>,
 ) -> Vec<Stat> {
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
@@ -92,7 +91,7 @@ fn solve_ffo<Eval: Evaluator>(
                     (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
                     false,
                     0,
-                    None,
+                    num_threads,
                 );
                 let end = start.elapsed();
                 let milli_seconds = end.as_millis() + 1; // ceil up, avoid zero-division
@@ -152,59 +151,58 @@ fn report_stats(stats: &[Stat]) {
     );
 }
 
+const FFO_PROBLEM_SETS: [&str; 4] = ["1-19", "20-39", "40-59", "60-79"];
+
 fn ffo_benchmark(matches: &ArgMatches) {
-    let mut solve_obj = setup_default();
-    let mut index: usize = 1;
+    let config = match matches.get_one::<String>("config") {
+        Some(path) => SolverConfig::load(Path::new(path)).unwrap_or_else(|e| {
+            eprintln!("{:#}", e);
+            std::process::exit(2);
+        }),
+        None => SolverConfig::default(),
+    };
+    // 再現できるよう、使った設定を出力する
+    println!("```toml\n{}```", config.to_toml());
+    let mut solve_obj = setup_with_config(&config);
     let mut stats = Vec::new();
     let worker_urls = match matches.get_many("workers") {
         Some(w) => w.cloned().collect::<Vec<String>>(),
         None => Vec::new(),
     };
-    //stats.extend(solve_ffo(
-    //    "problem/hard-20.obf",
-    //    &mut index,
-    //    &search_params,
-    //    evaluator.clone(),
-    //    &mut res_cache,
-    //    &mut eval_cache,
-    //));
-    //stats.extend(solve_ffo(
-    //    "problem/hard-25.obf",
-    //    &mut index,
-    //    &search_params,
-    //    evaluator.clone(),
-    //    &mut res_cache,
-    //    &mut eval_cache,
-    //));
-    stats.extend(solve_ffo(
-        "problem/fforum-1-19.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
-    stats.extend(solve_ffo(
-        "problem/fforum-20-39.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
-    stats.extend(solve_ffo(
-        "problem/fforum-40-59.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
-    stats.extend(solve_ffo(
-        "problem/fforum-60-79.obf",
-        &mut index,
-        &mut solve_obj,
-        &worker_urls,
-    ));
+    let problem_sets = match matches.get_many::<String>("problems") {
+        Some(p) => p.cloned().collect::<Vec<String>>(),
+        None => FFO_PROBLEM_SETS.iter().map(|s| s.to_string()).collect(),
+    };
+    let num_threads = matches
+        .get_one::<usize>("threads")
+        .copied()
+        .or(config.threads);
+    for set in &problem_sets {
+        // 番号は問題セット名の先頭の数字から始める（例: "40-59" なら 40）
+        let mut index: usize = set.split('-').next().unwrap().parse().unwrap();
+        stats.extend(solve_ffo(
+            &format!("problem/fforum-{}.obf", set),
+            &mut index,
+            &mut solve_obj,
+            &worker_urls,
+            num_threads,
+        ));
+    }
     report_stats(&stats);
 }
 
+pub fn parse_board(matches: &ArgMatches) {
+    let s = matches.get_one::<String>("str").unwrap();
+
+    let data: Vec<&str> = s.split(' ').collect();
+    let player = u64::from_str_radix(data[0], 16).unwrap();
+    let opponent = u64::from_str_radix(data[1], 16).unwrap();
+    let board = Board { player, opponent };
+    println!("{}", board);
+}
+
 async fn send_query_impl(board: Board, client: &Client) -> i8 {
-    let data = engine::search::SolveRequest {
+    let data = issen_core::search::SolveRequest {
         board: board.to_base81(),
         alpha: -64,
         beta: 64,
@@ -276,7 +274,28 @@ fn main() {
         .subcommand(
             Command::new("ffobench")
                 .about("Run FFO benchmark 1-79")
-                .arg(arg_worker_urls.clone()),
+                .arg(arg_worker_urls.clone())
+                .arg(
+                    Arg::new("problems")
+                        .short('p')
+                        .long("problems")
+                        .help("Problem sets to solve (default: all)")
+                        .action(ArgAction::Append)
+                        .value_parser(FFO_PROBLEM_SETS),
+                )
+                .arg(
+                    Arg::new("threads")
+                        .short('t')
+                        .long("threads")
+                        .help("Number of search threads (default: threads in the config, or number of logical CPUs)")
+                        .value_parser(clap::builder::RangedU64ValueParser::<usize>::new().range(1..)),
+                )
+                .arg(
+                    Arg::new("config")
+                        .short('c')
+                        .long("config")
+                        .help("Solver config file in TOML (see configs/default.toml)"),
+                ),
         )
         .subcommand(
             Command::new("play")
@@ -315,7 +334,12 @@ fn main() {
                 .arg(arg_output_file.clone())
                 .arg(Arg::new("from").required(true))
                 .arg(Arg::new("to").required(true))
-                .arg(Arg::new("width").required(true)),
+                .arg(Arg::new("width").required(true))
+                .arg(
+                    Arg::new("PATTERNS")
+                        .short('c')
+                        .help("パターンを読む評価関数の config.yaml（省略時は組み込みのパターン）"),
+                ),
         )
         .subcommand(
             Command::new("grow-book")

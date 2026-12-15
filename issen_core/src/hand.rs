@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod test;
 use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
@@ -40,6 +42,58 @@ impl Hand {
             tmp = tmp.flip_diag();
         }
         tmp
+    }
+}
+
+/// 置換表に入れるための、1バイトに詰めた `Option<Hand>`。
+/// `Hand` は `Play(usize)` を持つので、そのままでは `Option<Hand>` が16バイトになる。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedHand(u8);
+
+impl PackedHand {
+    const NONE: u8 = u8::MAX;
+    const PASS: u8 = 64;
+
+    pub const fn none() -> PackedHand {
+        PackedHand(Self::NONE)
+    }
+
+    pub fn unpack(self) -> Option<Hand> {
+        match self.0 {
+            Self::NONE => None,
+            Self::PASS => Some(Hand::Pass),
+            pos => Some(Hand::Play(pos as usize)),
+        }
+    }
+}
+
+impl PackedHand {
+    /// 置換表に詰めて入れるための 1 バイトの値
+    pub(crate) fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> PackedHand {
+        PackedHand(bits)
+    }
+}
+
+impl Default for PackedHand {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl From<Option<Hand>> for PackedHand {
+    fn from(hand: Option<Hand>) -> Self {
+        match hand {
+            None => PackedHand(Self::NONE),
+            Some(Hand::Pass) => PackedHand(Self::PASS),
+            Some(Hand::Play(pos)) => {
+                debug_assert!(pos < 64);
+                PackedHand(pos as u8)
+            }
+        }
     }
 }
 
