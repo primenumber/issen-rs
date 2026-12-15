@@ -54,6 +54,52 @@ struct ABDADAContext<Eval: Evaluator> {
     cs_hash: Arc<SearchingTable>,
     finished: Arc<AtomicBool>,
     stats: SolveStat,
+    // 探索経路上の並列部分の局面と、その窓
+    path: Vec<PathEntry>,
+    // 祖先の結果がほかのスレッドによって確定したときの、打ち切り先（path の添字）とその結果
+    abort: Option<(usize, i8, Option<Hand>)>,
+}
+
+struct PathEntry {
+    board: Board,
+    alpha: i8,
+    beta: i8,
+}
+
+// 共有置換表の上下界だけで、窓 (alpha, beta) の局面の結果が決まるなら返す
+fn decided_by_table(res_cache: &ResCacheTable, board: Board, alpha: i8, beta: i8) -> Option<(i8, Option<Hand>)> {
+    let entry = res_cache.get(board)?;
+    if entry.lower >= beta {
+        Some((entry.lower, entry.best.unpack()))
+    } else if entry.upper <= alpha {
+        Some((entry.upper, entry.best.unpack()))
+    } else {
+        None
+    }
+}
+
+// 子の探索が None で戻ったときの処理。自分の局面が打ち切り先ならその結果を返し、そうでなければ None を伝える
+fn resolve_abort<Eval: Evaluator>(ctx: &mut ABDADAContext<Eval>, my_index: usize) -> Option<(i8, Option<Hand>)> {
+    match ctx.abort {
+        Some((index, res, best)) if index == my_index => {
+            ctx.abort = None;
+            Some((res, best))
+        }
+        _ => None,
+    }
+}
+
+// 下界を共有置換表に書いて、ほかのスレッドに伝える
+fn publish_lower<Eval: Evaluator>(ctx: &ABDADAContext<Eval>, board: Board, lower: i8, best: Option<Hand>) {
+    update_table(
+        &ctx.solve_obj.res_cache,
+        ctx.solve_obj.cache_generation,
+        board,
+        lower,
+        best,
+        (lower - 1, lower),
+        (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
+    );
 }
 
 fn simplified_abdada_body<Eval: Evaluator>(
@@ -63,24 +109,41 @@ fn simplified_abdada_body<Eval: Evaluator>(
     passed: bool,
     depth: i8,
 ) -> Option<(i8, Option<Hand>)> {
+    let my_index = ctx.path.len() - 1;
+    macro_rules! child {
+        ($e:expr) => {
+            match $e {
+                Some(r) => r,
+                None => return resolve_abort(ctx, my_index),
+            }
+        };
+    }
     let v = move_ordering_impl(&mut ctx.solve_obj, board, None);
     if v.is_empty() {
         if passed {
             return Some((board.score(), Some(Hand::Pass)));
         }
-        let (child_res, _child_best) =
-            simplified_abdada_intro(ctx, board.pass_unchecked(), (-beta, -alpha), true, depth)?;
+        let r = simplified_abdada_intro(ctx, board.pass_unchecked(), (-beta, -alpha), true, depth);
+        let (child_res, _child_best) = child!(r);
         return Some((-child_res, Some(Hand::Pass)));
     }
+    let pv_node = beta as i16 - alpha as i16 > 1;
     let mut res = -(BOARD_SIZE as i8);
     let mut best = None;
     let mut deffered = Vec::new();
     for (i, (pos, next)) in v.into_iter().enumerate() {
         if i == 0 {
-            let (cres, _chand) = simplified_abdada_intro(ctx, next, (-beta, -alpha), false, depth + 1)?;
+            let r = simplified_abdada_intro(ctx, next, (-beta, -alpha), false, depth + 1);
+            let (cres, _chand) = child!(r);
             res = -cres;
             best = Some(pos);
-            alpha = max(alpha, res);
+            if res > alpha {
+                alpha = res;
+                ctx.path[my_index].alpha = alpha;
+                if pv_node && alpha < beta {
+                    publish_lower(ctx, board, alpha, best);
+                }
+            }
             if alpha >= beta {
                 return Some((res, best));
             }
@@ -90,23 +153,27 @@ fn simplified_abdada_body<Eval: Evaluator>(
             deffered.push((pos, next));
             continue;
         }
-        if deffered.len() > 0 {
-            if let Some(entry) = ctx.solve_obj.res_cache.get(board) {
-                if entry.lower >= beta {
-                    return Some((entry.lower, entry.best.unpack()));
-                } else if entry.lower > res {
-                    res = entry.lower;
-                    best = entry.best.unpack();
-                    alpha = max(alpha, res);
-                }
+        // ほかのスレッドがこの局面の上下界を狭めていたら使う
+        if let Some(entry) = ctx.solve_obj.res_cache.get(board) {
+            if entry.lower >= beta {
+                return Some((entry.lower, entry.best.unpack()));
+            } else if entry.upper <= alpha {
+                return Some((entry.upper, entry.best.unpack()));
+            } else if entry.lower > res {
+                res = entry.lower;
+                best = entry.best.unpack();
+                alpha = max(alpha, res);
+                ctx.path[my_index].alpha = alpha;
             }
         }
         ctx.cs_hash.start_search(next);
-        let (cres, _chand) = simplified_abdada_intro(ctx, next, (-alpha - 1, -alpha), false, depth + 1)?;
+        let r = simplified_abdada_intro(ctx, next, (-alpha - 1, -alpha), false, depth + 1);
         ctx.cs_hash.finish_search(next);
+        let (cres, _chand) = child!(r);
         let mut tmp = -cres;
         if alpha < tmp && tmp < beta {
-            let (cres, _chand) = simplified_abdada_intro(ctx, next, (-beta, -tmp), false, depth + 1)?;
+            let r = simplified_abdada_intro(ctx, next, (-beta, -tmp), false, depth + 1);
+            let (cres, _chand) = child!(r);
             tmp = -cres;
         }
         if tmp >= beta {
@@ -115,15 +182,26 @@ fn simplified_abdada_body<Eval: Evaluator>(
         if tmp > res {
             best = Some(pos);
             res = tmp;
-            alpha = max(alpha, res);
+            if res > alpha {
+                alpha = res;
+                ctx.path[my_index].alpha = alpha;
+                if pv_node {
+                    publish_lower(ctx, board, alpha, best);
+                }
+            }
         }
     }
     for (pos, next) in deffered {
+        if let Some(r) = decided_by_table(&ctx.solve_obj.res_cache, board, alpha, beta) {
+            return Some(r);
+        }
         // NWS
-        let (cres, _chand) = simplified_abdada_intro(ctx, next, (-alpha - 1, -alpha), false, depth + 1)?;
+        let r = simplified_abdada_intro(ctx, next, (-alpha - 1, -alpha), false, depth + 1);
+        let (cres, _chand) = child!(r);
         let mut tmp = -cres;
         if alpha < tmp && tmp < beta {
-            let (cres, _chand) = simplified_abdada_intro(ctx, next, (-beta, -tmp), false, depth + 1)?;
+            let r = simplified_abdada_intro(ctx, next, (-beta, -tmp), false, depth + 1);
+            let (cres, _chand) = child!(r);
             tmp = -cres;
         }
         if tmp >= beta {
@@ -132,7 +210,13 @@ fn simplified_abdada_body<Eval: Evaluator>(
         if tmp > res {
             best = Some(pos);
             res = tmp;
-            alpha = max(alpha, res);
+            if res > alpha {
+                alpha = res;
+                ctx.path[my_index].alpha = alpha;
+                if pv_node {
+                    publish_lower(ctx, board, alpha, best);
+                }
+            }
         }
     }
     Some((res, best))
@@ -165,7 +249,19 @@ fn simplified_abdada_intro<Eval: Evaluator>(
         CacheLookupResult::Cut(v) => return Some((v, None)),
         CacheLookupResult::NoCut(l, u, b) => (l, u, b),
     };
-    let (res, best) = simplified_abdada_body(ctx, board, (alpha, beta), passed, depth)?;
+    // 祖先の結果がほかのスレッドによって確定していたら（兄弟を探索していたスレッドがカットを見つけた、など）、
+    // ここから先の探索は無駄になるので、その祖先まで打ち切る
+    let res_cache = &ctx.solve_obj.res_cache;
+    for (index, entry) in ctx.path.iter().enumerate() {
+        if let Some((res, best)) = decided_by_table(res_cache, entry.board, entry.alpha, entry.beta) {
+            ctx.abort = Some((index, res, best));
+            return None;
+        }
+    }
+    ctx.path.push(PathEntry { board, alpha, beta });
+    let r = simplified_abdada_body(ctx, board, (alpha, beta), passed, depth);
+    ctx.path.pop();
+    let (res, best) = r?;
     if rem >= ctx.solve_obj.params.res_cache_limit {
         update_table(
             &ctx.solve_obj.res_cache,
@@ -204,6 +300,8 @@ pub fn simplified_abdada<Eval: Evaluator>(
                     cs_hash,
                     finished,
                     stats: SolveStat::zero(),
+                    path: Vec::new(),
+                    abort: None,
                 };
                 let res = simplified_abdada_intro(&mut ctx, board, (alpha, beta), passed, depth);
                 finished2.store(true, Ordering::SeqCst);
