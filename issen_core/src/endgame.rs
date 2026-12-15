@@ -7,9 +7,7 @@ use crate::hand::*;
 use crate::search::*;
 use crate::table::*;
 use arrayvec::ArrayVec;
-use crc64::Crc64;
 use std::cmp::max;
-use std::io::Write;
 
 // 以下の内部関数は、探索したノード数などを戻り値で返さずに引数 stat へ足し込む。
 // 戻り値の SolveStat（u64 が2つ）を呼び出し元が 16 バイトのベクトルとして読むと、
@@ -305,10 +303,7 @@ fn solve_inner_impl<Eval: Evaluator>(
         if rem < solve_obj.params.local_res_cache_limit {
             fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat)
         } else if rem < solve_obj.params.res_cache_limit {
-            let mut crc64 = Crc64::new();
-            crc64.write(&board.player.to_le_bytes()).unwrap();
-            crc64.write(&board.opponent.to_le_bytes()).unwrap();
-            let hash = crc64.get();
+            let hash = board_hash(board);
             let res_cache = solve_obj.local_res_cache.get(board, hash);
             let lookup_result = make_lookup_result(res_cache, (&mut alpha, &mut beta));
             let (lower, upper) = match lookup_result {

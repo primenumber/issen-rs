@@ -3,10 +3,8 @@ mod test;
 use crate::bits::*;
 use crate::board::*;
 use crate::hand::*;
-use crc64::Crc64;
 use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
-use std::io::Write;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 pub trait CacheElement: Clone + Default {
@@ -175,6 +173,14 @@ impl<T: CacheElement, const N: usize> Cluster<T, N> {
     }
 }
 
+/// 置換表の場所を決める局面のハッシュ（乗算と xor だけで計算する）
+#[inline]
+pub fn board_hash(board: Board) -> u64 {
+    let player = board.player.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let opponent = board.opponent.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    (player ^ opponent.rotate_left(31)).wrapping_mul(0xff51_afd7_ed55_8ccd)
+}
+
 #[derive(Clone)]
 pub struct CacheArray<T: CacheElement, const N: usize> {
     clusters: Vec<Cluster<T, N>>,
@@ -191,13 +197,18 @@ impl<T: CacheElement, const N: usize> CacheArray<T, N> {
         }
     }
 
+    // hash を [0, cycle) に写す（剰余の代わりに上位ビットを使う）
+    #[inline]
+    fn index(&self, hash: u64) -> usize {
+        ((hash as u128 * self.cycle as u128) >> 64) as usize
+    }
+
     pub fn get(&self, board: Board, hash: u64) -> Option<T> {
-        let index = (hash % self.cycle) as usize;
-        self.clusters[index].get(board)
+        self.clusters[self.index(hash)].get(board)
     }
 
     pub fn update(&mut self, new_elem: &T, hash: u64) {
-        let index = (hash % self.cycle) as usize;
+        let index = self.index(hash);
         self.clusters[index].update(new_elem);
     }
 }
@@ -220,24 +231,21 @@ impl<T: CacheElement, const N: usize> CacheTable<T, N> {
         }
     }
 
+    // バケットはハッシュの上位ビットで選び、バケット内の位置には上下を入れ替えたハッシュを使う
+    #[inline]
+    fn locate(&self, board: Board) -> (usize, u64) {
+        let hash = board_hash(board);
+        let bucket_id = ((hash as u128 * self.buckets as u128) >> 64) as usize;
+        (bucket_id, hash.rotate_left(32))
+    }
+
     pub fn get(&self, board: Board) -> Option<T> {
-        let mut crc64 = Crc64::new();
-        crc64.write(&board.player.to_le_bytes()).unwrap();
-        crc64.write(&board.opponent.to_le_bytes()).unwrap();
-        let hash = crc64.get();
-        let bucket_id = (hash % self.buckets) as usize;
-        let bucket_hash = hash / self.buckets;
+        let (bucket_id, bucket_hash) = self.locate(board);
         self.arrays[bucket_id].lock().get(board, bucket_hash)
     }
 
     pub fn update(&self, cache: T) {
-        let mut crc64 = Crc64::new();
-        let board = cache.get_key();
-        crc64.write(&board.player.to_le_bytes()).unwrap();
-        crc64.write(&board.opponent.to_le_bytes()).unwrap();
-        let hash = crc64.get();
-        let bucket_id = (hash % self.buckets) as usize;
-        let bucket_hash = hash / self.buckets;
+        let (bucket_id, bucket_hash) = self.locate(cache.get_key());
         self.arrays[bucket_id].lock().update(&cache, bucket_hash);
     }
 }
@@ -347,9 +355,7 @@ impl ResCacheTable {
 
     #[inline]
     fn cluster(&self, board: Board) -> &AtomicResCluster {
-        let hash = (board.player.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ board.opponent.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31))
-        .wrapping_mul(0xff51_afd7_ed55_8ccd);
+        let hash = board_hash(board);
         // hash を [0, clusters) に写す（剰余の代わりに上位ビットを使う）
         let index = ((hash as u128 * self.clusters.len() as u128) >> 64) as usize;
         unsafe { self.clusters.get_unchecked(index) }
