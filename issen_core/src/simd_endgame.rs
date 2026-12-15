@@ -19,6 +19,7 @@
 #[cfg(test)]
 mod test;
 use crate::board::*;
+use arrayvec::ArrayVec;
 
 /// 1 本のベクトルに入るレーン数
 const WIDTH: usize = 8;
@@ -150,6 +151,10 @@ struct Lanes {
     /// 使うスタックの段数（与えた局面の空きマス数の最大値 - 1）
     levels: usize,
     ordering: MoveOrdering,
+    /// `run` は、trap したレーンがこの数になるまで抜けない（動いているレーンがそれより少なければ、全部が trap するまで）。
+    /// trap したレーンは止まったまま待つ。抜けるたびにレジスタへの出し入れがあるので、
+    /// 短い探索を大量に流すときは 2 以上にするとよい
+    min_trapped: u32,
     node_count: usize,
     /// 進めたステップ数と、そのうちレーンが動いていた延べ数（計測用）
     steps: usize,
@@ -170,6 +175,7 @@ impl Lanes {
             act: 0,
             levels: 0,
             ordering: MoveOrdering::Naive,
+            min_trapped: 1,
             node_count: 0,
             steps: 0,
             lane_steps: 0,
@@ -541,6 +547,7 @@ mod kernel {
                         act: (self.act >> at) as __mmask8,
                     }
                 });
+                let min_trapped = self.min_trapped.min(self.act.count_ones());
                 let mut node_count = 0i32;
                 let mut steps = 0;
                 let trapped = loop {
@@ -549,7 +556,7 @@ mod kernel {
                         trapped |= (step::<L, ORD>(g, &mut node_count) as LaneMask) << (i * WIDTH);
                     }
                     steps += 1;
-                    if trapped != 0 || steps >= max_steps {
+                    if trapped.count_ones() >= min_trapped || steps >= max_steps {
                         break trapped;
                     }
                 };
@@ -704,6 +711,7 @@ mod kernel {
             let zero = splat(0);
             let levels = self.levels;
             let ordering = self.ordering;
+            let min_trapped = self.min_trapped.min(self.act.count_ones());
             let mut node_count = 0usize;
             let mut steps = 0;
             let trapped = loop {
@@ -811,7 +819,7 @@ mod kernel {
                     trapped |= (trap_m.to_bitmask() as LaneMask) << at;
                 }
                 steps += 1;
-                if trapped != 0 || steps >= max_steps {
+                if trapped.count_ones() >= min_trapped || steps >= max_steps {
                     break trapped;
                 }
             };
@@ -838,52 +846,232 @@ fn solve_last(board: Board) -> (i8, usize) {
     }
 }
 
+/// 上位ノード（空きマスがレーンに流す上限より多いノード）。
+/// 数が少ないので、合法手をすべて生成して並べ替える。子の探索結果は fail-soft で受け取る
+struct UpperNode {
+    alpha: i8,
+    beta: i8,
+    res: i8,
+    /// moves がパス 1 つだけ（手番を入れ替えた局面）である
+    pass_move: bool,
+    /// 並べ替えのキーと子局面
+    moves: ArrayVec<(u32, Board), MAX_UPPER_MOVES>,
+    next: usize,
+}
+
+const MAX_UPPER_MOVES: usize = 34;
+
+impl UpperNode {
+    fn empty() -> UpperNode {
+        UpperNode {
+            alpha: 0,
+            beta: 0,
+            res: 0,
+            pass_move: false,
+            moves: ArrayVec::new(),
+            next: 0,
+        }
+    }
+
+    // 大きいので、作り直さずにその場で書き換える
+    fn reset(&mut self, board: Board, (alpha, beta): (i8, i8), passed: bool) {
+        self.alpha = alpha;
+        self.beta = beta;
+        self.res = -(BOARD_SIZE as i8);
+        self.pass_move = false;
+        self.next = 0;
+        // 相手の weighted mobility が小さい手から（fastest-first）。同じなら下位ビットのマスから
+        self.moves.clear();
+        for (next, _pos) in board.next_iter_with_mobility(board.mobility_bits()) {
+            let weighted = weighted_mobility_from_bits(next.mobility_bits());
+            self.moves.push((((weighted as u32) << 8) | self.moves.len() as u32, next));
+        }
+        self.moves.sort_unstable_by_key(|&(key, _)| key);
+        if self.moves.is_empty() {
+            if passed {
+                self.res = board.score();
+            } else {
+                self.pass_move = true;
+                self.moves.push((0, board.pass_unchecked()));
+            }
+        }
+    }
+
+    fn commit(&mut self, child_score: i8) {
+        self.res = self.res.max(-child_score);
+        self.alpha = self.alpha.max(self.res);
+    }
+}
+
+/// 1 つの局面の上位ノードの探索。レーンごとに 1 つ持つ
+struct UpperSearch {
+    /// stack[..depth] が探索中のノード。その先は使い回すための領域
+    stack: Vec<UpperNode>,
+    depth: usize,
+    /// 空きマスがこれ以下の局面はレーンで探索する
+    lower_empties: u32,
+}
+
+enum UpperStep {
+    /// この局面と窓をレーンで探索して、結果を `resume` に渡す
+    Lane(Board, (i8, i8)),
+    /// 探索が終わった
+    Done(i8),
+}
+
+impl UpperSearch {
+    fn new(lower_empties: u32) -> UpperSearch {
+        assert!(2 <= lower_empties && lower_empties as usize <= MAX_EMPTIES);
+        UpperSearch {
+            stack: Vec::new(),
+            depth: 0,
+            lower_empties,
+        }
+    }
+
+    fn begin(&mut self, board: Board, window: (i8, i8), node_count: &mut usize) -> UpperStep {
+        debug_assert!(self.depth == 0);
+        match self.enter(board, window, false, node_count) {
+            Some(step) => step,
+            None => self.advance(node_count),
+        }
+    }
+
+    /// レーンに頼んだ探索の結果を受け取って、続きを進める
+    fn resume(&mut self, score: i8, node_count: &mut usize) -> UpperStep {
+        if self.depth == 0 {
+            return UpperStep::Done(score);
+        }
+        self.stack[self.depth - 1].commit(score);
+        self.advance(node_count)
+    }
+
+    // 局面に入る。上位ノードならスタックに積んで None を返す
+    fn enter(&mut self, board: Board, window: (i8, i8), passed: bool, node_count: &mut usize) -> Option<UpperStep> {
+        let rem = board.empty().count_ones();
+        if rem > self.lower_empties {
+            *node_count += 1;
+            if self.depth == self.stack.len() {
+                self.stack.push(UpperNode::empty());
+            }
+            self.stack[self.depth].reset(board, window, passed);
+            self.depth += 1;
+            return None;
+        }
+        if rem >= 2 {
+            return Some(UpperStep::Lane(board, window));
+        }
+        let (score, count) = solve_last(board);
+        *node_count += count;
+        if self.depth == 0 {
+            return Some(UpperStep::Done(score));
+        }
+        self.stack[self.depth - 1].commit(score);
+        None
+    }
+
+    fn advance(&mut self, node_count: &mut usize) -> UpperStep {
+        loop {
+            let node = &mut self.stack[self.depth - 1];
+            if node.alpha < node.beta && node.next < node.moves.len() {
+                let child = node.moves[node.next].1;
+                node.next += 1;
+                let (window, passed) = ((-node.beta, -node.alpha), node.pass_move);
+                if let Some(step) = self.enter(child, window, passed, node_count) {
+                    return step;
+                }
+                continue;
+            }
+            let score = node.res;
+            self.depth -= 1;
+            if self.depth == 0 {
+                return UpperStep::Done(score);
+            }
+            self.stack[self.depth - 1].commit(score);
+        }
+    }
+}
+
 /// `problems` の各局面を窓 (alpha, beta) で fail-soft に探索し、スコアを `results` に書く。
 /// 戻り値は探索したノード数。
 /// 各局面の空きマスは `MAX_EMPTIES` 以下で、alpha < beta であること。
 /// 探索が終わったレーンには、次の局面をその場で補充する
 pub fn solve_batch(problems: &[(Board, (i8, i8))], results: &mut [i8], ordering: MoveOrdering) -> usize {
+    solve_batch_two_level(problems, results, ordering, MAX_EMPTIES as u32)
+}
+
+/// `solve_batch` の二層版。空きマスが `lower_empties` より多いノードは、レーンごとのスカラーの探索で
+/// 合法手を fastest-first に並べて展開し、`lower_empties` 以下の部分木だけをレーンで探索する。
+/// 局面の空きマス数に上限は無い
+pub fn solve_batch_two_level(
+    problems: &[(Board, (i8, i8))],
+    results: &mut [i8],
+    ordering: MoveOrdering,
+    lower_empties: u32,
+) -> usize {
     let mut lanes = Lanes::new();
     lanes.ordering = ordering;
-    solve_batch_impl(&mut lanes, problems, results, LANES);
+    // 部分木ごとの探索は短いので、終わったレーンが 2 本たまってから補充する
+    if (lower_empties as usize) < MAX_EMPTIES {
+        lanes.min_trapped = 2;
+    }
+    solve_batch_impl(&mut lanes, problems, results, LANES, lower_empties);
     lanes.node_count
 }
 
 // lanes_used: 使うレーン数（WIDTH の倍数）
-fn solve_batch_impl(lanes: &mut Lanes, problems: &[(Board, (i8, i8))], results: &mut [i8], lanes_used: usize) {
+fn solve_batch_impl(
+    lanes: &mut Lanes,
+    problems: &[(Board, (i8, i8))],
+    results: &mut [i8],
+    lanes_used: usize,
+    lower_empties: u32,
+) {
     assert_eq!(problems.len(), results.len());
     let mut job = [0; LANES];
+    let mut upper: [UpperSearch; LANES] = std::array::from_fn(|_| UpperSearch::new(lower_empties));
     let mut next = 0;
-    let mut free: LaneMask = !0 >> (LANES - lanes_used);
+    // 探索結果を受け取るレーンと、そのスコア。None は、まだ局面を持っていないレーン
+    let mut pending: ArrayVec<(usize, Option<i8>), LANES> = (0..lanes_used).map(|lane| (lane, None)).collect();
     loop {
-        while free != 0 {
-            let lane = free.trailing_zeros() as usize;
-            free &= free - 1;
-            while next < problems.len() {
-                let (board, (alpha, beta)) = problems[next];
-                next += 1;
-                let rem = board.empty().count_ones() as usize;
-                assert!(rem <= MAX_EMPTIES && alpha < beta);
-                if rem <= 1 {
-                    let (score, count) = solve_last(board);
-                    results[next - 1] = score;
-                    lanes.node_count += count;
-                    continue;
+        for (lane, score) in pending.drain(..) {
+            let mut step = match score {
+                Some(score) => upper[lane].resume(score, &mut lanes.node_count),
+                None => UpperStep::Done(0),
+            };
+            // まだ局面を持っていないレーンには、書き出す結果が無い
+            let mut first = score.is_none();
+            loop {
+                match step {
+                    UpperStep::Lane(board, (alpha, beta)) => {
+                        lanes.start(lane, board, pack_window(alpha, beta));
+                        break;
+                    }
+                    UpperStep::Done(score) => {
+                        if !first {
+                            results[job[lane]] = score;
+                        }
+                        first = false;
+                        if next == problems.len() {
+                            break;
+                        }
+                        let (board, window) = problems[next];
+                        assert!(window.0 < window.1);
+                        job[lane] = next;
+                        next += 1;
+                        step = upper[lane].begin(board, window, &mut lanes.node_count);
+                    }
                 }
-                job[lane] = next - 1;
-                lanes.start(lane, board, pack_window(alpha, beta));
-                break;
             }
         }
         if lanes.act == 0 {
             break;
         }
-        free = lanes.run(usize::MAX);
-        let mut trapped = free;
+        let mut trapped = lanes.run(usize::MAX);
         while trapped != 0 {
             let lane = trapped.trailing_zeros() as usize;
             trapped &= trapped - 1;
-            results[job[lane]] = lanes.trapped_score(lane);
+            pending.push((lane, Some(lanes.trapped_score(lane))));
             lanes.stop(lane);
         }
     }

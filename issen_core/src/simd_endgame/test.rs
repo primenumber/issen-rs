@@ -286,7 +286,7 @@ fn print_batch() {
             let time = best_time(50, || {
                 lanes = Lanes::new();
                 lanes.ordering = ordering;
-                solve_batch_impl(&mut lanes, &problems, &mut results, lanes_used);
+                solve_batch_impl(&mut lanes, &problems, &mut results, lanes_used, MAX_EMPTIES as u32);
             });
             println!(
                 "rem {} {:?} x{}: {:.3} ms nodes {} ns/step {:.2} lane-steps/node {:.2} Mnps {:.1}",
@@ -367,8 +367,109 @@ fn test_solve_batch_lanes_used() {
         let mut lanes = Lanes::new();
         lanes.ordering = ordering;
         let mut results = vec![0; problems.len()];
-        solve_batch_impl(&mut lanes, &problems, &mut results, 8);
+        solve_batch_impl(&mut lanes, &problems, &mut results, 8, MAX_EMPTIES as u32);
         assert_eq!(results, expected, "{:?}", ordering);
         assert_eq!(lanes.node_count, expected_count, "{:?}", ordering);
+    }
+}
+
+// solve_batch_two_level の参照実装。上位ノードは fastest-first、下位は reference
+fn reference_two_level(
+    ordering: MoveOrdering,
+    lower_empties: u32,
+    board: Board,
+    (mut alpha, beta): (i8, i8),
+    passed: bool,
+    count: &mut usize,
+) -> i8 {
+    if board.empty().count_ones() <= lower_empties {
+        return reference(ordering, board, (alpha, beta), false, count);
+    }
+    *count += 1;
+    let mut nexts: Vec<(i8, Board)> = board
+        .next_iter_with_mobility(board.mobility_bits())
+        .map(|(next, _)| (weighted_mobility_from_bits(next.mobility_bits()), next))
+        .collect();
+    nexts.sort_by_key(|&(weighted, _)| weighted);
+    if nexts.is_empty() {
+        if passed {
+            return board.score();
+        }
+        return -reference_two_level(ordering, lower_empties, board.pass_unchecked(), (-beta, -alpha), true, count);
+    }
+    let mut res = -64;
+    for (_, next) in nexts {
+        res = res.max(-reference_two_level(ordering, lower_empties, next, (-beta, -alpha), false, count));
+        alpha = alpha.max(res);
+        if alpha >= beta {
+            break;
+        }
+    }
+    res
+}
+
+#[test]
+fn test_solve_batch_two_level() {
+    let mut rng = SmallRng::seed_from_u64(0xF00D);
+    for (rem, lower_empties) in [(7, 5), (8, 6), (9, 2), (10, 7), (10, 4), (5, 6)] {
+        let problems: Vec<_> = make_positions(rem, 1, &mut rng)
+            .into_iter()
+            .take(300)
+            .map(|board| (board, random_window(&mut rng)))
+            .collect();
+        for ordering in [MoveOrdering::Naive, MoveOrdering::ParityCorner] {
+            let mut expected_count = 0;
+            let expected: Vec<_> = problems
+                .iter()
+                .map(|&(board, window)| {
+                    reference_two_level(ordering, lower_empties, board, window, false, &mut expected_count)
+                })
+                .collect();
+            let mut results = vec![0; problems.len()];
+            let count = solve_batch_two_level(&problems, &mut results, ordering, lower_empties);
+            assert_eq!(results, expected, "{} {} {:?}", rem, lower_empties, ordering);
+            assert_eq!(count, expected_count, "{} {} {:?}", rem, lower_empties, ordering);
+        }
+    }
+}
+
+// 二層のまとめ解きの速度とノード数を、レーンに流す空きマス数の上限ごとに比べる
+// （cargo test --release -p issen_core print_two_level -- --nocapture --ignored）
+#[test]
+#[ignore]
+fn print_two_level() {
+    let mut obj = setup_for_test();
+    for rem in [7, 8, 9, 10] {
+        let problems = bench_problems(rem);
+        let mut results = vec![0; problems.len()];
+        for ordering in [MoveOrdering::Naive, MoveOrdering::Corner, MoveOrdering::ParityCorner] {
+            for lower_empties in [12, 8, 7, 6, 5, 4] {
+                if lower_empties != 12 && lower_empties >= rem {
+                    continue;
+                }
+                let mut nodes = 0;
+                let time = best_time(20, || {
+                    nodes = solve_batch_two_level(&problems, &mut results, ordering, lower_empties);
+                });
+                println!(
+                    "rem {} {:?} lower {}: {:.3} ms nodes {} Mnps {:.1}",
+                    rem,
+                    ordering,
+                    lower_empties,
+                    time * 1e3,
+                    nodes,
+                    nodes as f64 / time / 1e6
+                );
+            }
+        }
+        let mut nodes = 0;
+        let time = best_time(20, || {
+            obj.cache_generation += 1;
+            nodes = 0;
+            for &(board, window) in problems.iter() {
+                nodes += solve_inner(&mut obj, board, window, false).1.node_count;
+            }
+        });
+        println!("rem {} scalar: {:.3} ms nodes {} Mnps {:.1}", rem, time * 1e3, nodes, nodes as f64 / time / 1e6);
     }
 }
