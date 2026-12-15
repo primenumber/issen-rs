@@ -202,6 +202,22 @@ impl Lanes {
         self.act &= !(1 << lane);
     }
 
+    /// 動いているレーン `from` の状態を、空いているレーン `to` に移す
+    fn move_lane(&mut self, from: usize, to: usize) {
+        debug_assert!((self.act >> from) & 1 == 1 && (self.act >> to) & 1 == 0);
+        self.x[to] = self.x[from];
+        self.y[to] = self.y[from];
+        self.w[to] = self.w[from];
+        self.dbit[to] = self.dbit[from];
+        self.trap[to] = self.trap[from];
+        for level in 0..self.levels {
+            self.stack_x[level][to] = self.stack_x[level][from];
+            self.stack_y[level][to] = self.stack_y[level][from];
+            self.stack_w[level][to] = self.stack_w[level][from];
+        }
+        self.act = (self.act & !(1 << from)) | (1 << to);
+    }
+
     fn depth(&self, lane: usize) -> usize {
         self.dbit[lane].trailing_zeros() as usize
     }
@@ -255,99 +271,122 @@ impl Lanes {
     target_feature = "avx512f",
     target_feature = "avx512cd",
     target_feature = "avx512bw",
+    target_feature = "avx512vl",
     target_feature = "avx512vpopcntdq"
 ))]
 mod kernel {
     use super::*;
     use std::arch::x86_64::*;
 
-    #[inline(always)]
-    fn splat(v: u64) -> __m512i {
-        unsafe { _mm512_set1_epi64(v as i64) }
-    }
+    /// 512 ビット幅（ベクトル 1 本に 8 レーン）
+    mod wide {
+        use super::*;
+        use std::arch::x86_64::{
+            _mm512_add_epi64 as v_add_epi64, _mm512_and_si512 as v_and, _mm512_andnot_si512 as v_andnot,
+            _mm512_cmpgt_epi64_mask as v_cmpgt_epi64_mask, _mm512_cmple_epu64_mask as v_cmple_epu64_mask,
+            _mm512_cmpneq_epi64_mask as v_cmpneq_epi64_mask, _mm512_lzcnt_epi64 as v_lzcnt_epi64,
+            _mm512_mask_mov_epi64 as v_mask_mov_epi64, _mm512_mask_or_epi32 as v_mask_or_epi32,
+            _mm512_mask_or_epi64 as v_mask_or_epi64, _mm512_mask_slli_epi64 as v_mask_slli_epi64,
+            _mm512_mask_srli_epi64 as v_mask_srli_epi64, _mm512_mask_sub_epi64 as v_mask_sub_epi64,
+            _mm512_mask_ternarylogic_epi64 as v_mask_ternarylogic_epi64,
+            _mm512_mask_test_epi64_mask as v_mask_test_epi64_mask,
+            _mm512_mask_testn_epi64_mask as v_mask_testn_epi64_mask,
+            _mm512_maskz_mov_epi32 as v_maskz_mov_epi32, _mm512_maskz_mov_epi64 as v_maskz_mov_epi64,
+            _mm512_maskz_rol_epi32 as v_maskz_rol_epi32, _mm512_max_epu64 as v_max_epu64,
+            _mm512_max_epu8 as v_max_epu8, _mm512_or_si512 as v_or, _mm512_popcnt_epi32 as v_popcnt_epi32,
+            _mm512_popcnt_epi64 as v_popcnt_epi64, _mm512_set1_epi32 as v_set1_epi32,
+            _mm512_setzero_si512 as v_setzero, _mm512_shuffle_epi8 as v_shuffle_epi8,
+            _mm512_slli_epi64 as v_slli_epi64, _mm512_sllv_epi64 as v_sllv_epi64,
+            _mm512_srli_epi64 as v_srli_epi64, _mm512_srlv_epi64 as v_srlv_epi64,
+            _mm512_sub_epi64 as v_sub_epi64, _mm512_ternarylogic_epi64 as v_ternarylogic_epi64,
+            _mm512_test_epi32_mask as v_test_epi32_mask, _mm512_test_epi64_mask as v_test_epi64_mask,
+            _mm512_testn_epi64_mask as v_testn_epi64_mask, _mm512_xor_si512 as v_xor,
+        };
 
-    #[inline(always)]
-    unsafe fn load(a: &[u64; LANES], at: usize) -> __m512i {
-        unsafe { _mm512_load_si512(a[at..at + WIDTH].as_ptr() as *const _) }
-    }
+        type V = __m512i;
+        type ShiftCount = u32;
+        const VECTOR_LANES: usize = 8;
+        const LANE_MASK: __mmask8 = 0xFF;
+        const EVEN_DWORDS: __mmask16 = 0x5555;
 
-    #[inline(always)]
-    unsafe fn store(a: &mut [u64; LANES], at: usize, v: __m512i) {
-        unsafe { _mm512_store_si512(a[at..at + WIDTH].as_mut_ptr() as *mut _, v) }
-    }
-
-    /// 各レーンで、`pos` に打ったときに返る石。`lz` は 63 - pos。
-    /// 打つマスが空いているかどうかは見ない。`lz` が 64 のレーンは 0 を返す。
-    /// 1 方向あたりの命令数を減らすため、奥原氏のページ
-    /// （http://www.amy.hi-ho.ne.jp/okuhara/bitboard.htm の「AVX512CD/VL (マスクレジスタ)」）の方法を使う
-    #[inline(always)]
-    unsafe fn flip8(p: __m512i, o: __m512i, pos: __m512i, lz: __m512i) -> __m512i {
-        unsafe {
-            let om = _mm512_and_si512(o, splat(0x7E7E_7E7E_7E7E_7E7E));
-            let ones = splat(!0);
-            let mut flipped = _mm512_setzero_si512();
-            for i in 0..4 {
-                let oo = if i == 0 { o } else { om };
-                // pos より下位の方向。線上で相手の石でない最上位のマスが自分の石なら、それより上が返る。
-                // 「自分の石」と「相手でも自分でもないマス」を整数として比べると、どちらが上位にあるか分かる
-                let mask = _mm512_srlv_epi64(splat(FLIP_MASK1[i]), lz);
-                let mine = _mm512_and_si512(p, mask);
-                // mask & !oo & !mine
-                let other = _mm512_ternarylogic_epi64(oo, mask, mine, 0x04);
-                let below = _mm512_srlv_epi64(ones, _mm512_lzcnt_epi64(mine));
-                let k = _mm512_cmpgt_epi64_mask(mine, other);
-                // flipped | (mask & !below)
-                flipped = _mm512_mask_ternarylogic_epi64(flipped, k, below, mask, 0xF2);
-                // pos より上位の方向。相手の石でない最下位のマスまで（BLSMSK）に自分の石があれば、
-                // その最下位のマスが自分の石なので、間が返る
-                let mask = _mm512_sllv_epi64(splat(FLIP_MASK2[i]), pos);
-                let stop = _mm512_andnot_si512(oo, mask);
-                // mask & (stop ^ (stop - 1))
-                let upto = _mm512_ternarylogic_epi64(mask, _mm512_add_epi64(stop, ones), stop, 0x60);
-                let k = _mm512_test_epi64_mask(p, upto);
-                // flipped | (upto & !p)
-                flipped = _mm512_mask_ternarylogic_epi64(flipped, k, p, upto, 0xF2);
-            }
-            flipped
+        #[inline(always)]
+        fn splat(v: u64) -> V {
+            unsafe { _mm512_set1_epi64(v as i64) }
         }
+
+        #[inline(always)]
+        unsafe fn load(a: &[u64; LANES], at: usize) -> V {
+            unsafe { _mm512_load_si512(a[at..at + VECTOR_LANES].as_ptr() as *const _) }
+        }
+
+        #[inline(always)]
+        unsafe fn store(a: &mut [u64; LANES], at: usize, v: V) {
+            unsafe { _mm512_store_si512(a[at..at + VECTOR_LANES].as_mut_ptr() as *mut _, v) }
+        }
+
+        /// 128 ビットごとに (hi, lo) を並べたもの
+        #[inline(always)]
+        fn pairs(hi: i64, lo: i64) -> V {
+            unsafe { _mm512_set_epi64(hi, lo, hi, lo, hi, lo, hi, lo) }
+        }
+
+        include!("simd_endgame/avx512_body.rs");
     }
 
-    /// 未試行のマス `u` のうち、次に試す候補。`u` が 0 でなければ 0 でないものを返す
-    #[inline(always)]
-    unsafe fn candidates<const ORD: usize>(u: __m512i, empties: __m512i) -> __m512i {
-        unsafe {
-            let mut c = u;
-            if ORD & ORD_PARITY != 0 {
-                // 32 ビットごとの popcount が、区画ごとの空きマス数になる
-                let low = _mm512_popcnt_epi32(_mm512_and_si512(empties, splat(QUADRANT_LOW)));
-                let high = _mm512_popcnt_epi32(_mm512_and_si512(empties, splat(QUADRANT_HIGH)));
-                let one = _mm512_set1_epi32(1);
-                let low_k = _mm512_test_epi32_mask(low, one);
-                let high_k = _mm512_test_epi32_mask(high, one);
-                let odd = _mm512_maskz_mov_epi32(low_k, splat(QUADRANT_LOW));
-                let odd = _mm512_mask_or_epi32(odd, high_k, odd, splat(QUADRANT_HIGH));
-                let t = _mm512_and_si512(c, odd);
-                c = _mm512_mask_mov_epi64(c, _mm512_test_epi64_mask(t, t), t);
-            }
-            if ORD & ORD_CORNER != 0 {
-                let t = _mm512_and_si512(c, splat(CORNERS));
-                c = _mm512_mask_mov_epi64(c, _mm512_test_epi64_mask(t, t), t);
-            }
-            c
-        }
-    }
+    /// 256 ビット幅（ベクトル 1 本に 4 レーン）。動いているレーンが下位 4 本だけのときに使う。
+    /// Zen 4 では 512 ビットの演算が 2 つの μop になるので、こちらは半分のコストで済む
+    mod half {
+        use super::*;
+        use std::arch::x86_64::{
+            _mm256_add_epi64 as v_add_epi64, _mm256_and_si256 as v_and, _mm256_andnot_si256 as v_andnot,
+            _mm256_cmpgt_epi64_mask as v_cmpgt_epi64_mask, _mm256_cmple_epu64_mask as v_cmple_epu64_mask,
+            _mm256_cmpneq_epi64_mask as v_cmpneq_epi64_mask, _mm256_lzcnt_epi64 as v_lzcnt_epi64,
+            _mm256_mask_mov_epi64 as v_mask_mov_epi64, _mm256_mask_or_epi32 as v_mask_or_epi32,
+            _mm256_mask_or_epi64 as v_mask_or_epi64, _mm256_mask_slli_epi64 as v_mask_slli_epi64,
+            _mm256_mask_srli_epi64 as v_mask_srli_epi64, _mm256_mask_sub_epi64 as v_mask_sub_epi64,
+            _mm256_mask_ternarylogic_epi64 as v_mask_ternarylogic_epi64,
+            _mm256_mask_test_epi64_mask as v_mask_test_epi64_mask,
+            _mm256_mask_testn_epi64_mask as v_mask_testn_epi64_mask,
+            _mm256_maskz_mov_epi32 as v_maskz_mov_epi32, _mm256_maskz_mov_epi64 as v_maskz_mov_epi64,
+            _mm256_maskz_rol_epi32 as v_maskz_rol_epi32, _mm256_max_epu64 as v_max_epu64,
+            _mm256_max_epu8 as v_max_epu8, _mm256_or_si256 as v_or, _mm256_popcnt_epi32 as v_popcnt_epi32,
+            _mm256_popcnt_epi64 as v_popcnt_epi64, _mm256_set1_epi32 as v_set1_epi32,
+            _mm256_setzero_si256 as v_setzero, _mm256_shuffle_epi8 as v_shuffle_epi8,
+            _mm256_slli_epi64 as v_slli_epi64, _mm256_sllv_epi64 as v_sllv_epi64,
+            _mm256_srli_epi64 as v_srli_epi64, _mm256_srlv_epi64 as v_srlv_epi64,
+            _mm256_sub_epi64 as v_sub_epi64, _mm256_ternarylogic_epi64 as v_ternarylogic_epi64,
+            _mm256_test_epi32_mask as v_test_epi32_mask, _mm256_test_epi64_mask as v_test_epi64_mask,
+            _mm256_testn_epi64_mask as v_testn_epi64_mask, _mm256_xor_si256 as v_xor,
+        };
 
-    #[inline(never)]
-    unsafe fn final_score8(p: __m512i, o: __m512i) -> __m512i {
-        unsafe {
-            let pc = _mm512_popcnt_epi64(p);
-            let oc = _mm512_popcnt_epi64(o);
-            let win = _mm512_sub_epi64(splat(64), _mm512_add_epi64(oc, oc));
-            let lose = _mm512_sub_epi64(_mm512_add_epi64(pc, pc), splat(64));
-            let s = _mm512_mask_mov_epi64(lose, _mm512_cmpgt_epi64_mask(pc, oc), win);
-            let s = _mm512_maskz_mov_epi64(_mm512_cmpneq_epi64_mask(pc, oc), s);
-            _mm512_add_epi64(s, splat(SCORE_BIAS))
+        type V = __m256i;
+        type ShiftCount = i32;
+        const VECTOR_LANES: usize = 4;
+        const LANE_MASK: __mmask8 = 0x0F;
+        const EVEN_DWORDS: __mmask8 = 0x55;
+
+        #[inline(always)]
+        fn splat(v: u64) -> V {
+            unsafe { _mm256_set1_epi64x(v as i64) }
         }
+
+        #[inline(always)]
+        unsafe fn load(a: &[u64; LANES], at: usize) -> V {
+            unsafe { _mm256_load_si256(a[at..at + VECTOR_LANES].as_ptr() as *const _) }
+        }
+
+        #[inline(always)]
+        unsafe fn store(a: &mut [u64; LANES], at: usize, v: V) {
+            unsafe { _mm256_store_si256(a[at..at + VECTOR_LANES].as_mut_ptr() as *mut _, v) }
+        }
+
+        /// 128 ビットごとに (hi, lo) を並べたもの
+        #[inline(always)]
+        fn pairs(hi: i64, lo: i64) -> V {
+            unsafe { _mm256_set_epi64x(hi, lo, hi, lo) }
+        }
+
+        include!("simd_endgame/avx512_body.rs");
     }
 
     impl Lanes {
@@ -366,218 +405,42 @@ mod kernel {
 
         #[inline(always)]
         fn run_levels<const ORD: usize>(&mut self, max_steps: usize) -> LaneMask {
-            // 上位の組に動いているレーンが無ければ、下位の組だけを進める
-            if (self.act >> WIDTH) == 0 {
+            if (self.act >> (WIDTH / 2)) == 0 {
+                // 下位 4 レーンしか動いていなければ、256 ビット幅で進める
+                self.run_groups::<ORD, 0>(max_steps)
+            } else if (self.act >> WIDTH) == 0 {
+                // 上位の組に動いているレーンが無ければ、下位の組だけを進める
                 self.run_groups::<ORD, 1>(max_steps)
             } else {
                 self.run_groups::<ORD, GROUPS>(max_steps)
             }
         }
 
+        /// G は動かすベクトルの本数。0 なら 256 ビット幅の 1 本
         #[inline(always)]
         fn run_groups<const ORD: usize, const G: usize>(&mut self, max_steps: usize) -> LaneMask {
             match self.levels {
-                0 => self.run_impl::<0, ORD, G>(max_steps),
-                1 => self.run_impl::<1, ORD, G>(max_steps),
-                2 => self.run_impl::<2, ORD, G>(max_steps),
-                3 => self.run_impl::<3, ORD, G>(max_steps),
-                4 => self.run_impl::<4, ORD, G>(max_steps),
-                5 => self.run_impl::<5, ORD, G>(max_steps),
-                6 => self.run_impl::<6, ORD, G>(max_steps),
-                7 => self.run_impl::<7, ORD, G>(max_steps),
-                8 => self.run_impl::<8, ORD, G>(max_steps),
-                9 => self.run_impl::<9, ORD, G>(max_steps),
-                10 => self.run_impl::<10, ORD, G>(max_steps),
-                _ => self.run_impl::<MAX_LEVELS, ORD, G>(max_steps),
+                0 => self.run_width::<0, ORD, G>(max_steps),
+                1 => self.run_width::<1, ORD, G>(max_steps),
+                2 => self.run_width::<2, ORD, G>(max_steps),
+                3 => self.run_width::<3, ORD, G>(max_steps),
+                4 => self.run_width::<4, ORD, G>(max_steps),
+                5 => self.run_width::<5, ORD, G>(max_steps),
+                6 => self.run_width::<6, ORD, G>(max_steps),
+                7 => self.run_width::<7, ORD, G>(max_steps),
+                8 => self.run_width::<8, ORD, G>(max_steps),
+                9 => self.run_width::<9, ORD, G>(max_steps),
+                10 => self.run_width::<10, ORD, G>(max_steps),
+                _ => self.run_width::<MAX_LEVELS, ORD, G>(max_steps),
             }
         }
-    }
 
-    /// ベクトル 1 本分（8 レーン）の状態。スタックもレジスタに置けるように、ここに写して使う
-    struct Group<const L: usize> {
-        x: __m512i,
-        y: __m512i,
-        w: __m512i,
-        dbit: __m512i,
-        trap: __m512i,
-        sx: [__m512i; L],
-        sy: [__m512i; L],
-        sw: [__m512i; L],
-        act: __mmask8,
-    }
-
-    /// 1 ステップ進める。戻り値は trap したレーン
-    #[inline(always)]
-    unsafe fn step<const L: usize, const ORD: usize>(g: &mut Group<L>, node_count: &mut i32) -> __mmask8 {
-        unsafe {
-            let zero = _mm512_setzero_si512();
-            let one = splat(1);
-            let (x, y, w, dbit, trap, act) = (g.x, g.y, g.w, g.dbit, g.trap, g.act);
-            let bias2 = splat(2 * SCORE_BIAS);
-            // 1. 未試行の空きマスを 1 つ試す
-            // 相手の石に隣接していないマスには打てないので、候補から外す
-            let o = _mm512_andnot_si512(x, y);
-            let side = _mm512_ternarylogic_epi64(
-                o,
-                _mm512_and_si512(_mm512_slli_epi64(o, 1), splat(NOT_A_FILE)),
-                _mm512_and_si512(_mm512_srli_epi64(o, 1), splat(NOT_H_FILE)),
-                0xFE,
-            );
-            let near = _mm512_ternarylogic_epi64(side, _mm512_slli_epi64(side, 8), _mm512_srli_epi64(side, 8), 0xFE);
-            let u = _mm512_ternarylogic_epi64(x, y, near, 0x80);
-            // !(x ^ y)
-            let empties = _mm512_ternarylogic_epi64(x, y, y, 0xC3);
-            let c = candidates::<ORD>(u, empties);
-            let bit = _mm512_and_si512(c, _mm512_sub_epi64(zero, c));
-            let lz = _mm512_lzcnt_epi64(bit);
-            let pos = _mm512_sub_epi64(splat(63), lz);
-            let p = _mm512_andnot_si512(y, x);
-            let flip = flip8(p, o, pos, lz);
-            // 窓が開いているレーン
-            let closed = _mm512_add_epi64(w, _mm512_srli_epi64(w, 16));
-            let open_k = _mm512_mask_testn_epi64_mask(act, closed, splat(W_CLOSED_BIT));
-            let moved = _mm512_mask_test_epi64_mask(open_k, flip, flip);
-            let x1 = _mm512_xor_si512(x, bit);
-            let y1 = _mm512_xor_si512(y, bit);
-            let rest = _mm512_xor_si512(empties, bit);
-            // 最後の空きマスに打てたら、子に降りずにスコアを求める
-            let leaf_k = _mm512_mask_testn_epi64_mask(moved, rest, rest);
-            let push_k = moved & !leaf_k;
-            let passed_k = _mm512_test_epi64_mask(w, splat(W_PASSED_BIT));
-            let stones = _mm512_popcnt_epi64(_mm512_or_si512(p, flip));
-            // 2 * stones - 62 にバイアスを足したもの
-            let leaf_score = _mm512_add_epi64(_mm512_add_epi64(stones, stones), splat(SCORE_BIAS - 62));
-
-            // 2. 子に降りなかったレーンのうち、ノードが終わったもの（試すマスが無いか、窓が閉じた）
-            let u1 = _mm512_xor_si512(u, bit);
-            let cont_k = _mm512_mask_test_epi64_mask(open_k, u1, u1);
-            let done_k = act & !push_k & !cont_k;
-            // 1 手も打てなかった: パスするか、すでにパスした後なら終局
-            let no_move_k = _mm512_mask_testn_epi64_mask(done_k & !leaf_k, w, splat(W_RES_MASK));
-            let pass_k = no_move_k & !passed_k;
-            let end_k = no_move_k & passed_k;
-            let commit_k = done_k & !pass_k;
-            let trap_k = _mm512_mask_test_epi64_mask(commit_k, dbit, trap);
-            let pop_k = commit_k & !trap_k;
-            let mut res = _mm512_and_si512(_mm512_srli_epi64(w, W_RES_SHIFT), splat(W_SCORE));
-            res = _mm512_mask_mov_epi64(res, leaf_k, leaf_score);
-            // ノード数は solve_small と同じ数え方になるように数える。
-            // 空きマス 1 のノードは、打てたら 1、パスして相手が打てたら 2、どちらも打てなければ 0
-            *node_count += (push_k.count_ones() + pass_k.count_ones()) as i32;
-            if end_k != 0 {
-                res = _mm512_mask_mov_epi64(res, end_k, final_score8(p, o));
-                let end1_k = _mm512_mask_testn_epi64_mask(end_k, empties, _mm512_sub_epi64(empties, one));
-                *node_count -= 2 * end1_k.count_ones() as i32;
-            }
-            // 親から見たスコア。パスした後のノードは相手の手番になっているので、符号を変えない
-            let neg = _mm512_sub_epi64(bias2, res);
-            let value = _mm512_mask_mov_epi64(neg, passed_k, res);
-            // 親もこれで終わるなら、2 段戻る（親が trap する深さのときは戻らない）
-            let parent_done_k = _mm512_cmple_epu64_mask(res, _mm512_srli_epi64(w, W_PARENT_NBETA_SHIFT))
-                | _mm512_test_epi64_mask(w, splat(W_PARENT_LAST_BIT));
-            let pop2_k = pop_k & parent_done_k & _mm512_testn_epi64_mask(dbit, _mm512_slli_epi64(trap, 1));
-            // 親のスコアは、それまでの result と今回の値の max。それを祖父から見た値にする
-            let parent_res = _mm512_and_si512(_mm512_srli_epi64(w, W_PARENT_RES_SHIFT), splat(W_SCORE));
-            let parent_res = _mm512_max_epu64(parent_res, neg);
-            let parent_passed_k = _mm512_test_epi64_mask(w, splat(W_PARENT_PASSED_BIT));
-            let value2 = _mm512_mask_sub_epi64(parent_res, !parent_passed_k, bias2, parent_res);
-            let value = _mm512_mask_mov_epi64(value, pop2_k, value2);
-            // 読み出す段を決める深さ
-            let load_dbit = _mm512_mask_srli_epi64(dbit, pop2_k, dbit, 1);
-
-            // スタックの読み書き。レーンごとに深さが違うので、段ごとにマスクして行う
-            let mut nx = x1;
-            let mut ny = y1;
-            let mut pw = zero;
-            for level in 0..L {
-                let store_k = _mm512_mask_test_epi64_mask(push_k, dbit, splat(1 << level));
-                let load_k = _mm512_mask_test_epi64_mask(pop_k, load_dbit, splat(2 << level));
-                nx = _mm512_mask_mov_epi64(nx, load_k, g.sx[level]);
-                ny = _mm512_mask_mov_epi64(ny, load_k, g.sy[level]);
-                pw = _mm512_mask_mov_epi64(pw, load_k, g.sw[level]);
-                g.sx[level] = _mm512_mask_mov_epi64(g.sx[level], store_k, x1);
-                g.sy[level] = _mm512_mask_mov_epi64(g.sy[level], store_k, y1);
-                g.sw[level] = _mm512_mask_mov_epi64(g.sw[level], store_k, w);
-            }
-
-            // 次の状態
-            // 子: x = !((p ^ flip) | bit), y = !(o ^ flip)
-            nx = _mm512_mask_mov_epi64(nx, push_k, _mm512_ternarylogic_epi64(p, flip, bit, 0x41));
-            ny = _mm512_mask_mov_epi64(ny, push_k, _mm512_ternarylogic_epi64(o, flip, flip, 0xC3));
-            // パス: 手番を入れ替えて、空きマスをすべて未試行に戻す
-            nx = _mm512_mask_or_epi64(nx, pass_k, y1, empties);
-            ny = _mm512_mask_or_epi64(ny, pass_k, x1, empties);
-            // 親に戻る: alpha と result を value との max にする
-            let sv = _mm512_or_si512(value, _mm512_slli_epi64(value, W_RES_SHIFT));
-            let mut nw = _mm512_mask_mov_epi64(w, pop_k, _mm512_max_epu8(pw, sv));
-            // 子、パス: alpha と -beta を入れ替え、result を消す
-            let swapped = _mm512_maskz_rol_epi32(0x5555, w, 16);
-            // 子には、このノードの result、-beta（下位 8 ビット）とフラグも写す
-            // （バイトの並べ替えは 128 ビットごとなので、上位の 64 ビットは添字が 8 ずれる）
-            let lo = 0x02_80_04_80_01_00_03_02u64 as i64;
-            let hi = 0x0A_80_0C_80_09_08_0B_0Au64 as i64;
-            let child = _mm512_shuffle_epi8(w, _mm512_set_epi64(hi, lo, hi, lo, hi, lo, hi, lo));
-            let child = _mm512_ternarylogic_epi64(child, _mm512_slli_epi64(w, 1), splat(W_PARENT_PASSED_BIT), 0xF8);
-            nw = _mm512_mask_mov_epi64(nw, push_k, child);
-            let last_k = _mm512_mask_testn_epi64_mask(push_k, u1, u1);
-            nw = _mm512_mask_or_epi64(nw, last_k, nw, splat(W_PARENT_LAST_BIT));
-            nw = _mm512_mask_or_epi64(nw, pass_k, swapped, splat(W_PASSED_BIT));
-            g.x = nx;
-            g.y = ny;
-            g.w = nw;
-            let dbit = _mm512_mask_slli_epi64(dbit, push_k, dbit, 1);
-            g.dbit = _mm512_mask_srli_epi64(dbit, pop_k, load_dbit, 1);
-            trap_k
-        }
-    }
-
-    impl Lanes {
-        #[inline(never)]
-        fn run_impl<const L: usize, const ORD: usize, const G: usize>(&mut self, max_steps: usize) -> LaneMask {
-            unsafe {
-                let mut groups: [Group<L>; G] = std::array::from_fn(|i| {
-                    let at = i * WIDTH;
-                    Group {
-                        x: load(&self.x, at),
-                        y: load(&self.y, at),
-                        w: load(&self.w, at),
-                        dbit: load(&self.dbit, at),
-                        trap: load(&self.trap, at),
-                        sx: std::array::from_fn(|level| load(&self.stack_x[level], at)),
-                        sy: std::array::from_fn(|level| load(&self.stack_y[level], at)),
-                        sw: std::array::from_fn(|level| load(&self.stack_w[level], at)),
-                        act: (self.act >> at) as __mmask8,
-                    }
-                });
-                let min_trapped = self.min_trapped.min(self.act.count_ones());
-                let mut node_count = 0i32;
-                let mut steps = 0;
-                let trapped = loop {
-                    let mut trapped: LaneMask = 0;
-                    for (i, g) in groups.iter_mut().enumerate() {
-                        trapped |= (step::<L, ORD>(g, &mut node_count) as LaneMask) << (i * WIDTH);
-                    }
-                    steps += 1;
-                    if trapped.count_ones() >= min_trapped || steps >= max_steps {
-                        break trapped;
-                    }
-                };
-                for (i, g) in groups.iter().enumerate() {
-                    let at = i * WIDTH;
-                    for level in 0..L {
-                        store(&mut self.stack_x[level], at, g.sx[level]);
-                        store(&mut self.stack_y[level], at, g.sy[level]);
-                        store(&mut self.stack_w[level], at, g.sw[level]);
-                    }
-                    store(&mut self.x, at, g.x);
-                    store(&mut self.y, at, g.y);
-                    store(&mut self.w, at, g.w);
-                    store(&mut self.dbit, at, g.dbit);
-                }
-                self.node_count = self.node_count.wrapping_add(node_count as isize as usize);
-                self.steps += steps;
-                self.lane_steps += steps * self.act.count_ones() as usize;
-                trapped
+        #[inline(always)]
+        fn run_width<const L: usize, const ORD: usize, const G: usize>(&mut self, max_steps: usize) -> LaneMask {
+            match G {
+                0 => half::run_impl::<L, ORD, 1>(self, max_steps),
+                1 => wide::run_impl::<L, ORD, 1>(self, max_steps),
+                _ => wide::run_impl::<L, ORD, GROUPS>(self, max_steps),
             }
         }
     }
@@ -587,6 +450,7 @@ mod kernel {
     target_feature = "avx512f",
     target_feature = "avx512cd",
     target_feature = "avx512bw",
+    target_feature = "avx512vl",
     target_feature = "avx512vpopcntdq"
 )))]
 mod kernel {
@@ -1443,6 +1307,15 @@ impl LaneSolver {
                 break;
             }
             debug_assert!(self.lanes.act != 0);
+            // 動いているレーンが 4 本以下なら下位 4 レーンに寄せて、256 ビット幅で進められるようにする
+            if self.lanes.act.count_ones() as usize <= WIDTH / 2 {
+                while (self.lanes.act >> (WIDTH / 2)) != 0 {
+                    let from = (LaneMask::BITS - 1 - self.lanes.act.leading_zeros()) as usize;
+                    let to = (!self.lanes.act).trailing_zeros() as usize;
+                    self.lanes.move_lane(from, to);
+                    self.lane_node[to] = std::mem::replace(&mut self.lane_node[from], NO_NODE);
+                }
+            }
             let mut trapped = self.lanes.run(usize::MAX);
             while trapped != 0 {
                 let lane = trapped.trailing_zeros() as usize;
