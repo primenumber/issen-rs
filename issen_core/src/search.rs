@@ -65,7 +65,7 @@ impl Default for SearchParams {
         SearchParams {
             reduce: false,
             parallel_depth_limit: 16,
-            parallel_empties_limit: 16,
+            parallel_empties_limit: 15,
             eval_ordering_limit: 15,
             eval_mobility_ordering_limit: 13,
             res_cache_limit: 13,
