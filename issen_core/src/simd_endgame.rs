@@ -73,6 +73,8 @@ const FLIP_MASK2: [u64; 4] = [
 ];
 
 const CORNERS: u64 = 0x8100_0000_0000_0081;
+const NOT_A_FILE: u64 = 0xFEFE_FEFE_FEFE_FEFE;
+const NOT_H_FILE: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 // 盤面を 4x4 の 4 区画に分けたときの、左半分と右半分
 const QUADRANT_LOW: u64 = 0x0F0F_0F0F_0F0F_0F0F;
 const QUADRANT_HIGH: u64 = 0xF0F0_F0F0_F0F0_F0F0;
@@ -405,7 +407,16 @@ mod kernel {
             let (x, y, w, dbit, trap, act) = (g.x, g.y, g.w, g.dbit, g.trap, g.act);
             let bias2 = splat(2 * SCORE_BIAS);
             // 1. 未試行の空きマスを 1 つ試す
-            let u = _mm512_and_si512(x, y);
+            // 相手の石に隣接していないマスには打てないので、候補から外す
+            let o = _mm512_andnot_si512(x, y);
+            let side = _mm512_ternarylogic_epi64(
+                o,
+                _mm512_and_si512(_mm512_slli_epi64(o, 1), splat(NOT_A_FILE)),
+                _mm512_and_si512(_mm512_srli_epi64(o, 1), splat(NOT_H_FILE)),
+                0xFE,
+            );
+            let near = _mm512_ternarylogic_epi64(side, _mm512_slli_epi64(side, 8), _mm512_srli_epi64(side, 8), 0xFE);
+            let u = _mm512_ternarylogic_epi64(x, y, near, 0x80);
             // !(x ^ y)
             let empties = _mm512_ternarylogic_epi64(x, y, y, 0xC3);
             let c = candidates::<ORD>(u, empties);
@@ -413,7 +424,6 @@ mod kernel {
             let lz = _mm512_lzcnt_epi64(bit);
             let pos = _mm512_sub_epi64(splat(63), lz);
             let p = _mm512_andnot_si512(y, x);
-            let o = _mm512_andnot_si512(x, y);
             let flip = flip8(p, o, pos, lz);
             // 窓が開いているレーン
             let closed = _mm512_add_epi64(w, _mm512_srli_epi64(w, 16));
@@ -431,7 +441,7 @@ mod kernel {
             let leaf_score = _mm512_add_epi64(_mm512_add_epi64(stones, stones), splat(SCORE_BIAS - 62));
 
             // 2. 子に降りなかったレーンのうち、ノードが終わったもの（試すマスが無いか、窓が閉じた）
-            let u1 = _mm512_and_si512(x1, y1);
+            let u1 = _mm512_xor_si512(u, bit);
             let cont_k = _mm512_mask_test_epi64_mask(open_k, u1, u1);
             let done_k = act & !push_k & !cont_k;
             // 1 手も打てなかった: パスするか、すでにパスした後なら終局
@@ -710,14 +720,16 @@ mod kernel {
                     let w = group(&self.w, at);
                     let dbit = group(&self.dbit, at);
                     // 1. 未試行の空きマスを 1 つ試す
-                    let u = x & y;
+                    // 相手の石に隣接していないマスには打てないので、候補から外す
+                    let o = !x & y;
+                    let side = o | ((o << 1) & splat(NOT_A_FILE)) | ((o >> 1) & splat(NOT_H_FILE));
+                    let u = x & y & (side | (side << 8) | (side >> 8));
                     let empties = !(x ^ y);
                     let c = candidates(ordering, u, empties);
                     let bit = c & (zero - c);
                     let lz = bit.leading_zeros();
                     let pos = splat(63) - lz;
                     let p = x & !y;
-                    let o = !x & y;
                     let flip = flip8(p, o, pos, lz);
                     let open = act & ((w + (w >> 16)) & splat(W_CLOSED_BIT)).simd_eq(zero);
                     let moved = open & nonzero(flip);
@@ -732,7 +744,7 @@ mod kernel {
                     let leaf_score = stones + stones + splat(SCORE_BIAS - 62);
 
                     // 2. 子に降りなかったレーンのうち、ノードが終わったもの
-                    let u1 = x1 & y1;
+                    let u1 = u ^ bit;
                     let done = act & !push_m & !(open & nonzero(u1));
                     let no_move = done & !leaf_m & (w & splat(W_RES_MASK)).simd_eq(zero);
                     let pass_m = no_move & !passed;
