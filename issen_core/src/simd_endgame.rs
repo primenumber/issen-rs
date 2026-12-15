@@ -851,13 +851,16 @@ fn solve_last(board: Board) -> (i8, usize) {
 /// 上位ノード（空きマスがレーンに流す上限より多いノード）。
 /// 数が少ないので、合法手をすべて生成して並べ替える。子の探索結果は fail-soft で受け取る
 struct UpperNode {
-    alpha: i8,
-    beta: i8,
-    res: i8,
+    // i8 にすると、1 バイトずつ書いた直後にまとめて読むコードになって、ストアフォワーディングに失敗する
+    alpha: i32,
+    beta: i32,
+    res: i32,
     /// moves がパス 1 つだけ（手番を入れ替えた局面）である
     pass_move: bool,
-    /// 並べ替えのキーと子局面
-    moves: ArrayVec<(u32, Board), MAX_UPPER_MOVES>,
+    board: Board,
+    /// 並べ替えた手。上位が並べ替えのキー、下位 6 ビットが打つマス。
+    /// 子局面は配るときに作り直す（ノードを小さく保って、コピーとキャッシュミスを減らす）
+    moves: ArrayVec<u16, MAX_UPPER_MOVES>,
     next: usize,
 }
 
@@ -870,37 +873,61 @@ impl UpperNode {
             beta: 0,
             res: 0,
             pass_move: false,
+            board: Board { player: 0, opponent: 0 },
             moves: ArrayVec::new(),
             next: 0,
         }
     }
 
+    /// index 番目の手を打った局面
+    #[inline]
+    fn child(&self, index: usize) -> Board {
+        if self.pass_move {
+            return self.board.pass_unchecked();
+        }
+        let pos = (self.moves[index] & 63) as usize;
+        let flip = self.board.flip_unchecked(pos);
+        Board {
+            player: self.board.opponent ^ flip,
+            opponent: (self.board.player ^ flip) | (1 << pos),
+        }
+    }
+
     // 大きいので、作り直さずにその場で書き換える
     fn reset(&mut self, board: Board, (alpha, beta): (i8, i8), passed: bool) {
-        self.alpha = alpha;
-        self.beta = beta;
-        self.res = -(BOARD_SIZE as i8);
+        self.alpha = alpha as i32;
+        self.beta = beta as i32;
+        self.res = -(BOARD_SIZE as i32);
         self.pass_move = false;
         self.next = 0;
         // 相手の weighted mobility が小さい手から（fastest-first）。同じなら下位ビットのマスから
+        self.board = board;
         self.moves.clear();
-        for (next, _pos) in board.next_iter_with_mobility(board.mobility_bits()) {
+        let mut remain = board.mobility_bits();
+        while remain != 0 {
+            let pos = remain.trailing_zeros() as usize;
+            remain &= remain - 1;
+            let flip = board.flip_unchecked(pos);
+            let next = Board {
+                player: board.opponent ^ flip,
+                opponent: (board.player ^ flip) | (1 << pos),
+            };
             let weighted = weighted_mobility_from_bits(next.mobility_bits());
-            self.moves.push((((weighted as u32) << 8) | self.moves.len() as u32, next));
+            self.moves.push(((weighted as u16) << 6) | pos as u16);
         }
-        self.moves.sort_unstable_by_key(|&(key, _)| key);
+        self.moves.sort_unstable();
         if self.moves.is_empty() {
             if passed {
-                self.res = board.score();
+                self.res = board.score() as i32;
             } else {
                 self.pass_move = true;
-                self.moves.push((0, board.pass_unchecked()));
+                self.moves.push(0);
             }
         }
     }
 
     fn commit(&mut self, child_score: i8) {
-        self.res = self.res.max(-child_score);
+        self.res = self.res.max(-(child_score as i32));
         self.alpha = self.alpha.max(self.res);
     }
 }
@@ -976,15 +1003,15 @@ impl UpperSearch {
         loop {
             let node = &mut self.stack[self.depth - 1];
             if node.alpha < node.beta && node.next < node.moves.len() {
-                let child = node.moves[node.next].1;
+                let child = node.child(node.next);
                 node.next += 1;
-                let (window, passed) = ((-node.beta, -node.alpha), node.pass_move);
+                let (window, passed) = (((-node.beta) as i8, (-node.alpha) as i8), node.pass_move);
                 if let Some(step) = self.enter(child, window, passed, node_count) {
                     return step;
                 }
                 continue;
             }
-            let score = node.res;
+            let score = node.res as i8;
             self.depth -= 1;
             if self.depth == 0 {
                 return UpperStep::Done(score);
@@ -1117,6 +1144,10 @@ pub struct LaneSolver {
     /// 上位ノードの置換表。局面の値の上下界なので、別の局面を解くときにもそのまま使える
     table: LocalResCache,
     generation: u32,
+    /// 長男の探索が終わって、残りの手を配れるノード
+    ready: Vec<u32>,
+    /// 長男が終わる前でも手を配ってよいノード
+    speculative: Vec<u32>,
     tree: Vec<TreeNode>,
     free_nodes: Vec<u32>,
     /// レーンが探索している部分木の親（tree の添字）
@@ -1126,6 +1157,7 @@ pub struct LaneSolver {
 }
 
 const NO_NODE: u32 = u32::MAX;
+
 /// 上位ノードを展開する前に、安定石と置換表で枝刈りを試みる。
 /// Err ならそのスコアで探索を終えられる。Ok なら、狭めた窓などを返す
 fn probe_node(
@@ -1163,7 +1195,6 @@ fn probe_node(
 /// 二層で解くときの上位ノード。複数の子を同時に探索するので、スタックではなく木で持つ
 struct TreeNode {
     node: UpperNode,
-    board: Board,
     /// 置換表に結果を書くときに使う。ノードに入ったときの窓と、表にあった上下界
     entry: Entry,
     parent: u32,
@@ -1171,8 +1202,16 @@ struct TreeNode {
     running: u8,
     /// 探索が終わった子の数
     finished: u8,
-    /// 親の最初の手である
-    eldest: bool,
+    /// 根からの手順（何番目の手か）を 6 ビットずつ、上位から詰めたもの。
+    /// 小さいほど木の左（よい手の側）にある
+    path: u64,
+    depth: u8,
+    /// ノードを作った時点での見込み
+    kind: NodeKind,
+    /// 木の中にある（片付けられていない）
+    alive: bool,
+    /// `ready` に入っている
+    queued: bool,
     /// 探索中の子のうち、上位ノードであるもの（手の順）
     kids: ArrayVec<u32, MAX_UPPER_MOVES>,
 }
@@ -1185,6 +1224,18 @@ enum NodeKind {
     All,
     /// 最初の手で枝刈りされそう
     Cut,
+}
+
+impl TreeNode {
+    /// 次の手の、木の中での位置。探索中の子（より前の手）の中にある手のほうが小さくなる
+    fn next_key(&self) -> u64 {
+        self.path | path_digit(self.depth, self.node.next)
+    }
+}
+
+fn path_digit(depth: u8, index: usize) -> u64 {
+    // 深すぎて入りきらない分は区別しない
+    if depth < 10 { (index as u64) << (58 - 6 * depth as u32) } else { 0 }
 }
 
 impl NodeKind {
@@ -1208,9 +1259,8 @@ struct Entry {
 enum Work {
     /// この局面と窓をレーンで探索する。結果は tree の添字 .2 のノードに返す
     Lane(Board, (i8, i8), u32),
-    /// 木の形が変わった。根からやり直す
+    /// レーンに流す局面は無かったが、木の形が変わった。配るノードを選び直す
     Retry,
-    None,
 }
 
 impl Default for LaneSolver {
@@ -1231,11 +1281,13 @@ impl LaneSolver {
             lanes_used: WIDTH,
             lower_empties: 6,
             upper_lanes_used: WIDTH,
-            speculate: 2,
+            speculate: 1,
             stability_cut_empties: 8,
             table_empties: 8,
             table: LocalResCache::new(1 << 16),
             generation: 0,
+            ready: Vec::new(),
+            speculative: Vec::new(),
             tree: Vec::new(),
             free_nodes: Vec::new(),
             lane_node: [NO_NODE; LANES],
@@ -1306,19 +1358,26 @@ impl LaneSolver {
             Ok(entry) => entry,
             Err(score) => return (score, 0),
         };
-        let root = self.new_node(board, entry, false, NO_NODE);
+        self.ready.clear();
+        self.speculative.clear();
+        let root = self.new_node(board, entry, false, NO_NODE, NodeKind::Unknown);
         if self.tree[root as usize].node.moves.is_empty() {
             self.settle(root);
+        } else {
+            self.tree[root as usize].queued = true;
+            self.ready.push(root);
+            if self.may_speculate(NodeKind::Unknown) {
+                self.speculative.push(root);
+            }
         }
         let usable: LaneMask = !0 >> (LANES - self.upper_lanes_used);
         while self.root_score.is_none() {
             let mut free = usable & !self.lanes.act;
             while free != 0 && self.root_score.is_none() {
-                // 長男が終わったノードの手が無ければ、長男が終わる前の兄弟の手を先読みで配る
-                let mut work = self.find_work(root, 0, NodeKind::Unknown);
-                if matches!(work, Work::None) && self.speculate > 0 {
-                    work = self.find_work(root, self.speculate, NodeKind::Unknown);
-                }
+                let Some(index) = self.next_ready() else {
+                    break;
+                };
+                let work = self.take_move(index);
                 match work {
                     Work::Lane(board, (alpha, beta), owner) => {
                         let lane = free.trailing_zeros() as usize;
@@ -1327,7 +1386,6 @@ impl LaneSolver {
                         self.lane_node[lane] = owner;
                     }
                     Work::Retry => {}
-                    Work::None => break,
                 }
             }
             if self.root_score.is_some() {
@@ -1348,7 +1406,6 @@ impl LaneSolver {
                 self.commit_child(owner, score);
             }
         }
-        debug_assert!(self.lanes.act == 0 && self.free_nodes.len() == self.tree.len());
         (self.root_score.unwrap(), self.lanes.node_count + self.upper_node_count)
     }
 
@@ -1363,60 +1420,98 @@ impl LaneSolver {
         )
     }
 
-    fn new_node(&mut self, board: Board, entry: Entry, passed: bool, parent: u32) -> u32 {
+    fn new_node(&mut self, board: Board, entry: Entry, passed: bool, parent: u32, kind: NodeKind) -> u32 {
         self.upper_node_count += 1;
         let index = self.free_nodes.pop().unwrap_or_else(|| {
             self.tree.push(TreeNode {
                 node: UpperNode::empty(),
-                board,
                 entry,
                 parent: NO_NODE,
                 running: 0,
                 finished: 0,
-                eldest: false,
+                path: 0,
+                depth: 0,
+                kind: NodeKind::Unknown,
+                alive: false,
+                queued: false,
                 kids: ArrayVec::new(),
             });
             self.tree.len() as u32 - 1
         });
         let tree_node = &mut self.tree[index as usize];
         tree_node.node.reset(board, entry.window, passed);
-        tree_node.board = board;
         tree_node.entry = entry;
         tree_node.parent = parent;
         tree_node.running = 0;
         tree_node.finished = 0;
+        tree_node.kind = kind;
+        tree_node.path = 0;
+        tree_node.depth = 0;
+        tree_node.alive = true;
+        tree_node.queued = false;
         tree_node.kids.clear();
         index
     }
 
-    /// 空いたレーンに探索させる局面を、手の順に深さ優先で探す。
-    /// 各ノードでは、長男の探索が終わるまで他の手を配らない。
-    /// `speculate` が 1 なら全探索になりそうなノード（`kind` が All）では配り、2 ならどのノードでも配る
-    fn find_work(&mut self, index: u32, speculate: u8, kind: NodeKind) -> Work {
-        // 長男で枝刈りされなかったノードは、全部の子を探索することになりそう
-        let kind = if self.tree[index as usize].finished > 0 { NodeKind::All } else { kind };
-        // 探索中の子（より前の手）の中を先に探す
-        for i in 0..self.tree[index as usize].kids.len() {
-            let kid = self.tree[index as usize].kids[i];
-            match self.find_work(kid, speculate, kind.child(self.tree[kid as usize].eldest)) {
-                Work::None => {}
-                work => return work,
-            }
-        }
-        let tree_node = &mut self.tree[index as usize];
-        let node = &mut tree_node.node;
-        let allowed = match speculate {
+    fn may_speculate(&self, kind: NodeKind) -> bool {
+        match self.speculate {
             0 => false,
             1 => kind == NodeKind::All,
             _ => true,
-        };
-        if node.next == node.moves.len() || (!allowed && tree_node.finished == 0 && tree_node.running > 0) {
-            return Work::None;
         }
-        let child = node.moves[node.next].1;
-        let eldest = node.next == 0;
+    }
+
+    /// 次に手を配るノード。長男の探索が終わったノードを優先し、無ければ先読みしてよいノード。
+    /// どちらも、木の左にある手（よい手の側）を先に選ぶ
+    fn next_ready(&mut self) -> Option<u32> {
+        let mut best = (u64::MAX, NO_NODE);
+        let mut i = 0;
+        while i < self.ready.len() {
+            let index = self.ready[i];
+            let tree_node = &mut self.tree[index as usize];
+            if tree_node.alive
+                && tree_node.node.next < tree_node.node.moves.len()
+                && (tree_node.finished > 0 || tree_node.running == 0)
+            {
+                best = best.min((tree_node.next_key(), index));
+                i += 1;
+            } else {
+                tree_node.queued = false;
+                self.ready.swap_remove(i);
+            }
+        }
+        if best.1 != NO_NODE {
+            return Some(best.1);
+        }
+        let mut i = 0;
+        while i < self.speculative.len() {
+            let index = self.speculative[i];
+            let tree_node = &self.tree[index as usize];
+            // 長男が終わったノードは ready に入っている
+            if tree_node.alive
+                && tree_node.node.next < tree_node.node.moves.len()
+                && tree_node.finished == 0
+                && self.may_speculate(tree_node.kind)
+            {
+                best = best.min((tree_node.next_key(), index));
+                i += 1;
+            } else {
+                self.speculative.swap_remove(i);
+            }
+        }
+        (best.1 != NO_NODE).then_some(best.1)
+    }
+
+    /// ノードの次の手を配る
+    fn take_move(&mut self, index: u32) -> Work {
+        let tree_node = &mut self.tree[index as usize];
+        let (path, depth) = (tree_node.next_key(), tree_node.depth + 1);
+        let node = &mut tree_node.node;
+        let child = node.child(node.next);
+        // 長男で枝刈りされなかったノードは、全部の子を探索することになりそう
+        let kind = if tree_node.finished > 0 { NodeKind::All } else { tree_node.kind }.child(node.next == 0);
         node.next += 1;
-        let (window, passed) = ((-node.beta, -node.alpha), node.pass_move);
+        let (window, passed) = (((-node.beta) as i8, (-node.alpha) as i8), node.pass_move);
         let rem = child.empty().count_ones();
         if rem > self.lower_empties {
             tree_node.running += 1;
@@ -1427,15 +1522,20 @@ impl LaneSolver {
                     return Work::Retry;
                 }
             };
-            let kid = self.new_node(child, entry, passed, index);
+            let kid = self.new_node(child, entry, passed, index, kind);
             self.tree[index as usize].kids.push(kid);
-            self.tree[kid as usize].eldest = eldest;
+            self.tree[kid as usize].path = path;
+            self.tree[kid as usize].depth = depth;
             if self.tree[kid as usize].node.moves.is_empty() {
                 // どちらも打てない局面
                 self.settle(kid);
                 return Work::Retry;
             }
-            return self.find_work(kid, speculate, kind.child(eldest));
+            if self.may_speculate(kind) {
+                self.speculative.push(kid);
+            }
+            // 新しいノードの最初の手
+            return self.take_move(kid);
         }
         if rem >= 2 {
             tree_node.running += 1;
@@ -1454,34 +1554,44 @@ impl LaneSolver {
         tree_node.node.commit(score);
         tree_node.running -= 1;
         tree_node.finished += 1;
-        self.settle(index);
+        if self.settle(index) {
+            return;
+        }
+        // 長男が終わったので、残りの手を配れる
+        let tree_node = &mut self.tree[index as usize];
+        if tree_node.node.next < tree_node.node.moves.len() && !tree_node.queued {
+            tree_node.queued = true;
+            self.ready.push(index);
+        }
     }
 
-    /// ノードの探索が終わっていたら、片付けて結果を親に返す
-    fn settle(&mut self, index: u32) {
+    /// ノードの探索が終わっていたら、片付けて結果を親に返し、true を返す
+    fn settle(&mut self, index: u32) -> bool {
         let tree_node = &self.tree[index as usize];
         let node = &tree_node.node;
         let closed = node.alpha >= node.beta;
         if !closed && (node.next < node.moves.len() || tree_node.running > 0) {
-            return;
+            return false;
         }
-        let (score, parent) = (node.res, tree_node.parent);
+        let (score, parent) = (node.res as i8, tree_node.parent);
         if tree_node.entry.record {
             let entry = tree_node.entry;
-            let record = make_record(self.generation, tree_node.board, score, None, entry.window, entry.range);
-            self.table.update(&record, board_hash(tree_node.board));
+            let record = make_record(self.generation, node.board, score, None, entry.window, entry.range);
+            self.table.update(&record, board_hash(node.board));
         }
         // 窓が閉じたのなら、探索中の子は要らない
         self.abort_children(index);
+        self.tree[index as usize].alive = false;
         self.free_nodes.push(index);
         if parent == NO_NODE {
             self.root_score = Some(score);
-            return;
+            return true;
         }
         let kids = &mut self.tree[parent as usize].kids;
         let at = kids.iter().position(|&kid| kid == index).unwrap();
         kids.remove(at);
         self.commit_child(parent, score);
+        true
     }
 
     fn abort_children(&mut self, index: u32) {
@@ -1496,6 +1606,7 @@ impl LaneSolver {
         }
         while let Some(kid) = self.tree[index as usize].kids.pop() {
             self.abort_children(kid);
+            self.tree[kid as usize].alive = false;
             self.free_nodes.push(kid);
         }
         self.tree[index as usize].running = 0;
