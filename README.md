@@ -8,8 +8,8 @@ GPLv3
 
 ## prerequirements
 
-~~AVX2 and BMI2 enabled x86\_64 CPU (Intel: Haswell or later, AMD: Excavator or later)~~
 issen-rs is now portable! We have confirmed that it works on x86\_64 (AMD64) and AArch64.
+In environments where BMI2 is available but performs very poorly, you can specify `slow_pext` feature to use a fallback implementation that avoids `pext`, thereby mitigating performance degradation.
 
 ## Setup
 
@@ -20,12 +20,20 @@ $ wget https://poyo.me/reversi/table220710.tar.gz
 $ tar xf table220710.tar.gz
 ```
 
-## Run
+## Build and run
 
-compile and run
-
-```Shell
-$ cargo run --release -- ffobench
+```sh
+cargo build --release
+cargo test --release                              # Some tests are very slow, so a release build is recommended
+cargo test --release test_lookup_result           # Run a single test by specifying its name
+cargo test --release -p issen_core board::        # Tests for a specific module
+cargo bench                                       # #[bench] functions. They are in the same test.rs as the tests.
+cargo bench bench_move_ordering                   # Run a single benchmark
+cargo fmt                                         # rustfmt.toml: max_width = 120
+cargo run --release -- ffobench                   # FFO endgame benchmark #1-79（problem/fforum-*.obf）
+cargo run --release -- ffobench -p 40-59          # Specify problem set(s)（1-19 / 20-39 / 40-59 / 60-79。Multiple sets can be specified）
+cargo run --release -- ffobench -c my.toml -t 32  # Specify configuration file (TOML) and number of threads
+cargo run --release -- <subcommand> --help
 ```
 
 ## Benchmark result
