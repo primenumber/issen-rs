@@ -165,15 +165,24 @@ fn test_solve_batch() {
 fn test_lane_solver() {
     let mut rng = SmallRng::seed_from_u64(0xDEADBEAF);
     let mut solver = LaneSolver::new();
-    for (min_split_empties, ordering, lanes_used) in [
-        (2, MoveOrdering::Naive, 8),
-        (4, MoveOrdering::ParityCorner, 8),
-        (3, MoveOrdering::Corner, 16),
+    // (min_split_empties, 順序, レーン数, lower_empties, speculate)。lower_empties 12 は二層にしない場合
+    for (min_split_empties, ordering, lanes_used, lower_empties, speculate) in [
+        (2, MoveOrdering::Naive, 8, 12, 0),
+        (4, MoveOrdering::ParityCorner, 8, 12, 0),
+        (3, MoveOrdering::Corner, 16, 12, 0),
+        (4, MoveOrdering::ParityCorner, 8, 6, 1),
+        (4, MoveOrdering::Naive, 8, 2, 2),
+        (4, MoveOrdering::Corner, 8, 4, 0),
+        (4, MoveOrdering::ParityCorner, 16, 5, 2),
+        (4, MoveOrdering::ParityCorner, 8, 3, 1),
     ] {
+        solver.speculate = speculate;
+        solver.upper_lanes_used = lanes_used;
         solver.min_split_empties = min_split_empties;
         solver.lanes_used = lanes_used;
+        solver.lower_empties = lower_empties;
         solver.set_ordering(ordering);
-        for rem in 0..=9 {
+        for rem in 0..=10 {
             for board in make_positions(rem, 1, &mut rng) {
                 let (alpha, beta) = random_window(&mut rng);
                 let mut count = 0;
@@ -184,7 +193,7 @@ fn test_lane_solver() {
                 } else if exact >= beta {
                     assert!(beta <= res && res <= exact);
                 } else {
-                    assert_eq!(res, exact);
+                    assert_eq!(res, exact, "{} {} {} {:?} {:?} {}", lower_empties, solver.speculate, rem, (alpha, beta), ordering, board.to_base81());
                 }
             }
         }
@@ -316,14 +325,25 @@ fn print_batch() {
 #[ignore]
 fn print_lane_solver() {
     let mut obj = setup_for_test();
-    for rem in [6, 8, 10] {
+    for rem in [6, 8, 9, 10] {
         let problems = bench_problems(rem);
-        for ordering in ORDERINGS {
+        // lower_empties 12 は二層にしない場合。(lower_empties, 二層で使うレーン数)
+        for (ordering, (lower_empties, upper_lanes, speculate)) in [MoveOrdering::Naive, MoveOrdering::ParityCorner]
+            .into_iter()
+            .flat_map(|o| [(12, 8, 0), (6, 8, 0), (6, 8, 1), (6, 8, 2), (7, 8, 2), (5, 8, 2), (6, 16, 2)].map(|l| (o, l)))
+        {
+            if lower_empties != 12 && lower_empties >= rem {
+                continue;
+            }
+            let lanes = if lower_empties == 12 { 8 } else { upper_lanes };
             let mut nodes = 0;
             let mut steps = (0, 0);
             let time = best_time(20, || {
                 let mut solver = LaneSolver::new();
                 solver.set_ordering(ordering);
+                solver.lower_empties = lower_empties;
+                solver.upper_lanes_used = upper_lanes;
+                solver.speculate = speculate;
                 nodes = 0;
                 for &(board, window) in problems.iter() {
                     nodes += solver.solve(board, window).1;
@@ -331,12 +351,15 @@ fn print_lane_solver() {
                 steps = solver.steps();
             });
             println!(
-                "rem {} {:?}: {:.3} ms nodes {} utilization {:.1}% Mnps {:.1}",
+                "rem {} {:?} lower {} x{}{}: {:.3} ms nodes {} utilization {:.1}% Mnps {:.1}",
                 rem,
                 ordering,
+                lower_empties,
+                lanes,
+                ["", " spec1", " spec2"][speculate as usize],
                 time * 1e3,
                 nodes,
-                100.0 * steps.1 as f64 / (steps.0 * 8) as f64,
+                100.0 * steps.1 as f64 / (steps.0 * lanes) as f64,
                 nodes as f64 / time / 1e6,
             );
         }
