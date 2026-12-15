@@ -833,6 +833,48 @@ mod kernel {
     }
 }
 
+// レーンを使わない fail-soft の alpha-beta。隅を先に試す
+fn solve_scalar(board: Board, (mut alpha, beta): (i8, i8), passed: bool, rem: u32, node_count: &mut usize) -> i8 {
+    if rem <= 1 {
+        let (score, count) = solve_last(board);
+        *node_count += count;
+        return score;
+    }
+    *node_count += 1;
+    const CORNERS: u64 = 0x8100_0000_0000_0081;
+    let mut res = -(BOARD_SIZE as i8);
+    let mut pass = true;
+    let empties = board.empty();
+    for mask in [CORNERS, !CORNERS] {
+        let mut remain = empties & mask;
+        while remain != 0 {
+            let pos = remain.trailing_zeros() as usize;
+            remain &= remain - 1;
+            let flip = board.flip_unchecked(pos);
+            if flip == 0 {
+                continue;
+            }
+            let next = Board {
+                player: board.opponent ^ flip,
+                opponent: (board.player ^ flip) | (1 << pos),
+            };
+            pass = false;
+            res = res.max(-solve_scalar(next, (-beta, -alpha), false, rem - 1, node_count));
+            alpha = alpha.max(res);
+            if alpha >= beta {
+                return res;
+            }
+        }
+    }
+    if pass {
+        if passed {
+            return board.score();
+        }
+        return -solve_scalar(board.pass_unchecked(), (-beta, -alpha), true, rem, node_count);
+    }
+    res
+}
+
 // 空きマスが 1 以下の局面は、レーンを使わずに解く。戻り値は (スコア, ノード数)
 fn solve_last(board: Board) -> (i8, usize) {
     if board.empty() == 0 {
@@ -1158,6 +1200,7 @@ pub struct LaneSolver {
 
 const NO_NODE: u32 = u32::MAX;
 
+
 /// 上位ノードを展開する前に、安定石と置換表で枝刈りを試みる。
 /// Err ならそのスコアで探索を終えられる。Ok なら、狭めた窓などを返す
 fn probe_node(
@@ -1380,6 +1423,14 @@ impl LaneSolver {
                 let work = self.take_move(index);
                 match work {
                     Work::Lane(board, (alpha, beta), owner) => {
+                        // 動いているレーンが無く、他に配れる局面も無いなら、レーンを使わずに解く。
+                        // 1 レーンだけ動かすステップは、スカラーの探索より割に合わない
+                        if self.lanes.act == 0 && self.next_ready().is_none() {
+                            let rem = board.empty().count_ones();
+                            let score = solve_scalar(board, (alpha, beta), false, rem, &mut self.upper_node_count);
+                            self.commit_child(owner, score);
+                            continue;
+                        }
                         let lane = free.trailing_zeros() as usize;
                         free &= free - 1;
                         self.lanes.start(lane, board, pack_window(alpha, beta));
