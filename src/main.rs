@@ -149,6 +149,15 @@ fn report_stats(stats: &[Stat]) {
         elapsed_sum,
         to_si(nodes_per_sec)
     );
+    // YBWC で、スレッドに仕事が無かった時間（全スレッドの和）
+    let wait_nanos = issen_core::ybwc::WAIT_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+    if wait_nanos > 0 {
+        println!(
+            "[YBWC] idle: {:.3}s, waits: {}",
+            wait_nanos as f64 / 1e9,
+            issen_core::ybwc::WAIT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
 }
 
 const FFO_PROBLEM_SETS: [&str; 4] = ["1-19", "20-39", "40-59", "60-79"];

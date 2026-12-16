@@ -8,6 +8,7 @@ use crate::last_cache::*;
 use crate::midgame::*;
 use crate::table::*;
 use crate::think::*;
+use crate::ybwc::*;
 use anyhow::Result;
 use arrayvec::ArrayVec;
 use crc64::Crc64;
@@ -32,11 +33,35 @@ pub struct SolveResponse {
     pub st_cut_count: usize,
 }
 
+/// 並列探索のアルゴリズム
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParallelAlgorithm {
+    /// Simplified ABDADA（`midgame.rs`）。全スレッドがルートから同じ探索を行い、置換表を介して協調する
+    Abdada,
+    /// Young Brothers Wait Concept（`ybwc.rs`）。長男の探索が終わった局面の残りの手を、空いているスレッドに配る
+    Ybwc,
+}
+
 /// 探索のパラメータ。空きマス数の閾値の意味は各フィールドのコメントを参照。
 /// 設定ファイル（`SolverConfig`）から読むときは、書かれていないフィールドに `Default` の値を使う。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchParams {
+    /// 並列探索のアルゴリズム
+    pub parallel_algorithm: ParallelAlgorithm,
+    /// YBWC: 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
+    pub ybwc_split_all: bool,
+    /// YBWC: カットされる見込みの局面（CUT ノード）は、長男のあと弟がこの数だけ失敗するまで、
+    /// ほかに手伝える分割点が無いスレッドにしか手を配らない。
+    /// 既定の値（`ybwc_cut_wait` 2、`ybwc_all_wait` 1）は 64 スレッド以下で最良。
+    /// 96 スレッド以上では、どちらも 0 にしたほうが速い（192 スレッドで約 8%。64 スレッドでは約 3% 遅い）
+    pub ybwc_cut_wait: usize,
+    /// YBWC: 長男を待たずに分割した局面は、手がこの数だけ失敗するまで、
+    /// ほかに手伝える分割点が無いスレッドにしか手を配らない
+    pub ybwc_all_wait: usize,
+    /// YBWC: 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
+    pub ybwc_spin_us: u64,
     /// move ordering で評価値が最善手より大きく劣る手を探索しない（完全読みではなくなる）
     pub reduce: bool,
     /// この深さ以上では並列探索をやめて逐次探索に移る
@@ -63,6 +88,11 @@ pub struct SearchParams {
 impl Default for SearchParams {
     fn default() -> Self {
         SearchParams {
+            parallel_algorithm: ParallelAlgorithm::Abdada,
+            ybwc_split_all: true,
+            ybwc_cut_wait: 2,
+            ybwc_all_wait: 1,
+            ybwc_spin_us: 10000,
             reduce: false,
             parallel_depth_limit: 16,
             parallel_empties_limit: 15,
@@ -406,7 +436,21 @@ pub fn solve<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
-    simplified_abdada(solve_obj, board, (alpha, beta), passed, depth, num_threads)
+    solve_parallel(solve_obj, board, (alpha, beta), passed, depth, num_threads)
+}
+
+fn solve_parallel<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+) -> (i8, Option<Hand>, SolveStat) {
+    match solve_obj.params.parallel_algorithm {
+        ParallelAlgorithm::Abdada => simplified_abdada(solve_obj, board, (alpha, beta), passed, depth, num_threads),
+        ParallelAlgorithm::Ybwc => ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads),
+    }
 }
 
 // num_threads: number of searching threads, use number of cpus when None
@@ -416,7 +460,7 @@ pub fn solve_with_move<Eval: Evaluator>(
     _sub_solver: &Arc<SubSolver>,
     num_threads: Option<usize>,
 ) -> Hand {
-    if let Some(best) = simplified_abdada(
+    if let Some(best) = solve_parallel(
         solve_obj,
         board,
         (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
@@ -432,7 +476,7 @@ pub fn solve_with_move<Eval: Evaluator>(
     let mut result = -65;
     for pos in board.mobility() {
         let next = board.play(pos).unwrap();
-        let res = -simplified_abdada(
+        let res = -solve_parallel(
             solve_obj,
             next,
             (-(BOARD_SIZE as i8), -result),

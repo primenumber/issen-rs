@@ -26,6 +26,20 @@ buckets = 2048
 entries_per_bucket = 16384
 
 [search]
+# 並列探索のアルゴリズム。"abdada"（Simplified ABDADA）か "ybwc"（Young Brothers Wait Concept）
+parallel_algorithm = "abdada"
+# 以下の ybwc_... は parallel_algorithm = "ybwc" のときだけ使う。
+# 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
+ybwc_split_all = true
+# カットされる見込みの局面（CUT ノード）は、長男のあと弟がこの数だけ失敗するまで、
+# ほかに手伝える分割点が無いスレッドにしか手を配らない。
+# 既定の値（ybwc_cut_wait = 2、ybwc_all_wait = 1）は 64 スレッド以下で最良。
+# 96 スレッド以上では、どちらも 0 にしたほうが速い（192 スレッドで約 8%。64 スレッドでは約 3% 遅い）
+ybwc_cut_wait = 2
+# 長男を待たずに分割した局面についての、同じ意味の数
+ybwc_all_wait = 1
+# 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
+ybwc_spin_us = 10000
 reduce = false
 parallel_depth_limit = 16
 # 空きマスがこれより少ない局面は逐次探索に移る

@@ -46,6 +46,11 @@ async fn worker_impl<Eval: Evaluator>(
 
 async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let search_params = SearchParams {
+        parallel_algorithm: ParallelAlgorithm::Abdada,
+        ybwc_split_all: true,
+        ybwc_cut_wait: 2,
+        ybwc_all_wait: 1,
+        ybwc_spin_us: 10000,
         reduce: false,
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,

@@ -290,6 +290,11 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
     let eval_cache = Arc::new(EvalCacheTable::new(512, 4096));
     let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
     let search_params = SearchParams {
+        parallel_algorithm: ParallelAlgorithm::Abdada,
+        ybwc_split_all: true,
+        ybwc_cut_wait: 2,
+        ybwc_all_wait: 1,
+        ybwc_spin_us: 10000,
         reduce: false,
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,
