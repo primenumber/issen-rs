@@ -96,7 +96,7 @@ pub struct SearchParams {
 impl Default for SearchParams {
     fn default() -> Self {
         SearchParams {
-            parallel_algorithm: ParallelAlgorithm::Abdada,
+            parallel_algorithm: ParallelAlgorithm::Ybwc,
             ybwc_split_all: true,
             ybwc_cut_wait: 2,
             ybwc_all_wait: 1,
