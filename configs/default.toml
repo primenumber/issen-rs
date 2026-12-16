@@ -27,7 +27,7 @@ entries_per_bucket = 16384
 
 [search]
 # 並列探索のアルゴリズム。"abdada"（Simplified ABDADA）か "ybwc"（Young Brothers Wait Concept）
-parallel_algorithm = "abdada"
+parallel_algorithm = "ybwc"
 # 以下の ybwc_... は parallel_algorithm = "ybwc" のときだけ使う。
 # 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
 ybwc_split_all = true
