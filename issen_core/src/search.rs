@@ -183,6 +183,7 @@ fn make_ordering_searcher<Eval: Evaluator>(
         timer: None,
         node_count: 0,
         cache_generation,
+        reduce_shallow: true,
     }
 }
 
@@ -545,6 +546,9 @@ pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
     }
 }
 
+/// 手の並べ替えの探索で、最善の手からこれ以上（石）悪い手の値は正確に求めない
+const ORDERING_WINDOW: i32 = 4;
+
 fn calc_max_depth(rem: i8) -> i8 {
     let mut th_depth = 9;
     if rem <= 27 {
@@ -552,7 +556,7 @@ fn calc_max_depth(rem: i8) -> i8 {
     }
     let mut max_depth = 0;
     if rem >= th_depth {
-        max_depth = (rem - 15) / 3;
+        max_depth = (rem - 14) / 3;
         if rem >= 27 {
             max_depth += 1;
         }
@@ -625,18 +629,28 @@ pub fn move_ordering_impl<Eval: Evaluator>(
                 .eval_children(board, &children, &mut scores[..children.len()]);
         } else {
             // 置換表の状態が変わるので、探索は前の反復で並べた順に行う
+            // 最善の手より ORDERING_WINDOW 石以上悪いと分かれば十分なので、そこで窓を切る
+            // （悪い手は反証が1つ見つかったところで打ち切られる）
+            let mut best = score_max;
             for &i in order.iter() {
-                scores[i as usize] = solve_obj
+                let beta = if best < score_max {
+                    (best as i32 + ORDERING_WINDOW * score_scale as i32).min(score_max as i32) as i16
+                } else {
+                    score_max
+                };
+                let score = solve_obj
                     .ordering_searcher
                     .think(
                         children[i as usize].0,
                         score_min,
-                        score_max,
+                        beta,
                         false,
                         think_depth as i32 * DEPTH_SCALE,
                     )
                     .unwrap()
                     .0;
+                scores[i as usize] = score;
+                best = best.min(score);
             }
         }
         keys.clear();

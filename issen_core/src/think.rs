@@ -26,6 +26,9 @@ pub struct Searcher<Eval: Evaluator> {
     pub timer: Option<Timer>,
     pub node_count: usize,
     pub cache_generation: u32,
+    /// 深さ2・3の探索でも、評価値で手を並べ、見込みの薄い手を浅く読む
+    /// （完全読みの手の並べ替え用。false なら深さ4以上だけ）
+    pub reduce_shallow: bool,
 }
 
 impl<Eval: Evaluator> Clone for Searcher<Eval> {
@@ -36,6 +39,7 @@ impl<Eval: Evaluator> Clone for Searcher<Eval> {
             timer: self.timer.clone(),
             node_count: self.node_count.clone(),
             cache_generation: self.cache_generation.clone(),
+            reduce_shallow: self.reduce_shallow,
         }
     }
 }
@@ -158,7 +162,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         depth: i32,
     ) -> Option<(i16, Hand)> {
         const MAX_NEXT_COUNT: usize = 32;
-        let use_eval_depth = 4;
+        let use_eval_depth = if self.reduce_shallow { 2 } else { 4 };
         // 子局面とその着手可能位置
         let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
         let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
@@ -205,7 +209,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 } else {
                     DEPTH_SCALE
                 };
-                let next_depth = max(2 * DEPTH_SCALE, depth - reduce);
+                let next_depth = max((2 * DEPTH_SCALE).min(depth - DEPTH_SCALE), depth - reduce);
                 let tmp = -self.think(next, -alpha - 1, -alpha, false, next_depth)?.0;
                 if tmp > res {
                     res = tmp;
@@ -258,7 +262,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         if depth <= 0 {
             let res = self.evaluator.eval(board);
             Some((res, None))
-        } else if depth <= 3 * DEPTH_SCALE {
+        } else if depth <= if self.reduce_shallow { DEPTH_SCALE } else { 3 * DEPTH_SCALE } {
             let (res, best) = self.think_naive(board, alpha, beta, passed, depth)?;
             Some((res, Some(best)))
         } else {
