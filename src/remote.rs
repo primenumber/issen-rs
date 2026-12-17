@@ -50,6 +50,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ybwc_split_all: true,
         ybwc_cut_wait: 2,
         ybwc_all_wait: 1,
+        ybwc_pv_split: true,
         ybwc_spin_us: 10000,
         reduce: false,
         parallel_depth_limit: 16,

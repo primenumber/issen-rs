@@ -59,6 +59,10 @@ struct SplitState {
     counted: bool,
     // カットせずに終わった手の数（分割の前に探索した長男は数えない）
     done: usize,
+    // 長男と並行に見積もりの窓で探索して、見積もりを上回った手。長男の結果が出てから探索し直す
+    redo: u32,
+    // 置き場から取り下げた。このあと手を戻してはいけない
+    dead: bool,
 }
 
 struct SplitPoint {
@@ -77,6 +81,9 @@ struct SplitPoint {
     // 閉じている（false の）分割点の手は、ほかに手伝える分割点が無いスレッドだけが取る。
     // カットされそうな局面の弟を先走って探索すると、無駄になりやすいため
     open: AtomicBool,
+    // 長男を探索中で、弟の手を値の見積もりの窓で先に探索している（PV の局面だけ）。
+    // 書き換えは state のロックを持って行う
+    speculative: AtomicBool,
     state: Mutex<SplitState>,
 }
 
@@ -105,6 +112,22 @@ impl SplitPoint {
                 .avail
                 .fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    // 手 bits を、配る手に戻す。戻したら true（呼んだ側がロックを放してから notify する）
+    fn requeue(&self, shared: &Shared, st: &mut SplitState, bits: u32) -> bool {
+        if bits == 0 || st.cut || st.dead {
+            return false;
+        }
+        st.remaining |= bits;
+        self.exhausted.store(false, Ordering::Relaxed);
+        if !st.counted {
+            st.counted = true;
+            shared.slots[self.owner]
+                .avail
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        true
     }
 
     fn is_under(self: &Arc<Self>, ancestor: &Arc<SplitPoint>) -> bool {
@@ -196,7 +219,9 @@ impl Shared {
         let mut splits = lock_spin(&slot.splits);
         let top = splits.pop();
         debug_assert!(top.is_some_and(|top| Arc::ptr_eq(&top, sp)));
-        sp.uncount(self, &mut lock_spin(&sp.state));
+        let mut st = lock_spin(&sp.state);
+        st.dead = true;
+        sp.uncount(self, &mut st);
     }
 
     // 公開されている分割点から手を1つ取る。under を指定したら、その分割点の下にあるものに限る
@@ -319,6 +344,10 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
             NodeType::Cut,
         )?;
         let mut tmp = -cres;
+        if alpha < tmp && tmp < beta && sp.speculative.load(Ordering::Relaxed) {
+            // 見積もりを上回った。長男の結果（本当の alpha）が出てから探索し直す
+            return Some((tmp, true));
+        }
         if alpha < tmp && tmp < beta {
             // ほかのスレッドが alpha を上げていたら、その値から探索し直す
             let lower = max(tmp, lock_spin(&sp.state).alpha);
@@ -335,13 +364,20 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
                 tmp = -cres;
             }
         }
-        Some(tmp)
+        Some((tmp, false))
     })();
     let mut opened = false;
     let wake_owner = {
         let mut st = lock_spin(&sp.state);
         st.running -= 1;
-        if let Some(tmp) = result
+        if let Some((_, true)) = result {
+            // 長男がもう終わっていたら、すぐ配り直す
+            if sp.speculative.load(Ordering::Relaxed) {
+                st.redo |= 1 << index;
+            } else {
+                opened = sp.requeue(&ctx.shared, &mut st, 1 << index);
+            }
+        } else if let Some((tmp, _)) = result
             && !st.cut
         {
             if tmp > st.res {
@@ -362,7 +398,7 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
                 }
             }
         }
-        st.cut || st.running == 0
+        st.cut || (st.running == 0 && st.remaining == 0)
     };
     if opened {
         ctx.shared.notify();
@@ -383,6 +419,8 @@ fn ybwc_body<Eval: Evaluator>(
     depth: i8,
     node_type: NodeType,
     old_best: Option<Hand>,
+    // PV の局面の値の見積もり（前のパスの結果）。あれば、弟の手をこの値の窓で長男と並行に探索する
+    pv_estimate: Option<i8>,
 ) -> Option<(i8, Option<Hand>)> {
     if let Some((res, pos)) = etc_cut(&ctx.solve_obj, board, beta) {
         return Some((res, Some(pos)));
@@ -408,11 +446,116 @@ fn ybwc_body<Eval: Evaluator>(
         )?;
         return Some((-child_res, Some(Hand::Pass)));
     }
+    let owner = ctx.id;
+    let new_split = |moves: ArrayVec<(Hand, Board), MAX_NEXT_COUNT>,
+                     start: usize,
+                     alpha: i8,
+                     res: i8,
+                     best: Option<Hand>,
+                     wait: usize,
+                     speculative: bool| {
+        let len = moves.len();
+        Arc::new(SplitPoint {
+            parent: parent.cloned(),
+            moves,
+            beta,
+            depth,
+            owner,
+            cut: AtomicBool::new(false),
+            exhausted: AtomicBool::new(false),
+            wait,
+            open: AtomicBool::new(wait == 0),
+            speculative: AtomicBool::new(speculative),
+            state: Mutex::new(SplitState {
+                remaining: ((1u64 << len) - 1) as u32 & !((1u32 << start) - 1),
+                alpha,
+                res,
+                best,
+                running: 0,
+                cut: false,
+                counted: false,
+                done: 0,
+                redo: 0,
+                dead: false,
+            }),
+        })
+    };
     let mut res = -(BOARD_SIZE as i8);
     let mut best = None;
     let mut start = 0;
-    // 全部の手を探索する見込みの局面は、長男の結果を待たずに分割する。それ以外は長男を自分で探索する
-    if !(ctx.shared.split_all && node_type == NodeType::All && beta as i16 - alpha as i16 == 1) {
+    let mut v = v;
+    let mut split: Option<Arc<SplitPoint>> = None;
+    if let Some(estimate) = pv_estimate
+        && node_type == NodeType::Pv
+        && alpha < estimate
+        && estimate < beta
+        && v.len() >= 2
+    {
+        // PV の局面: 長男を待つあいだ仕事が無いスレッドのために、弟の手を見積もりの窓 (estimate, estimate + 1) で
+        // 先に配る。長男の値が見積もり以上なら、見積もり以下と分かった弟はそのまま使える。
+        // 見積もりを上回った弟は、長男の値が出てから探索し直す
+        let (pos, next) = v[0];
+        let sp = new_split(v.clone(), 1, estimate, res, None, 0, true);
+        ctx.shared.register(ctx.id, &sp);
+        let eldest = ybwc_intro(
+            ctx,
+            Some(&sp),
+            next,
+            (-beta, -alpha),
+            false,
+            depth + 1,
+            NodeType::Pv,
+        );
+        let mut requeued = false;
+        let keep = {
+            let mut st = lock_spin(&sp.state);
+            sp.speculative.store(false, Ordering::Relaxed);
+            match eldest {
+                // 弟がカットした（長男の探索はそれで打ち切られた）か、祖先で打ち切られた
+                None => true,
+                Some((cres, _)) if st.cut || -cres >= estimate => {
+                    let eldest_res = -cres;
+                    if !st.cut {
+                        if eldest_res > st.res {
+                            st.res = eldest_res;
+                            st.best = Some(pos);
+                        }
+                        st.alpha = max(st.alpha, eldest_res);
+                        if eldest_res >= beta {
+                            st.cut = true;
+                            sp.cut.store(true, Ordering::Relaxed);
+                            sp.exhausted.store(true, Ordering::Relaxed);
+                            sp.uncount(&ctx.shared, &mut st);
+                        } else {
+                            let redo = std::mem::take(&mut st.redo);
+                            requeued = sp.requeue(&ctx.shared, &mut st, redo);
+                        }
+                    }
+                    true
+                }
+                Some((cres, _)) => {
+                    // 見積もりが高すぎた。見積もりの窓での結果は使えないので、この分割点は捨てて、
+                    // 長男の値からふつうに分割し直す（弟の探索結果は置換表に残っている）
+                    st.cut = true;
+                    sp.cut.store(true, Ordering::Relaxed);
+                    sp.exhausted.store(true, Ordering::Relaxed);
+                    res = -cres;
+                    best = Some(pos);
+                    start = 1;
+                    false
+                }
+            }
+        };
+        if requeued {
+            ctx.shared.notify();
+        }
+        if keep {
+            split = Some(sp);
+        } else {
+            ctx.shared.unregister(ctx.id, &sp);
+        }
+    } else if !(ctx.shared.split_all && node_type == NodeType::All && beta as i16 - alpha as i16 == 1) {
+        // 全部の手を探索する見込みの局面は、長男の結果を待たずに分割する。それ以外は長男を自分で探索する
         let (pos, next) = v[0];
         let (cres, _) = ybwc_intro(
             ctx,
@@ -430,38 +573,31 @@ fn ybwc_body<Eval: Evaluator>(
         best = Some(pos);
         start = 1;
     }
-    let wait = if start == 0 {
-        ctx.shared.all_wait
-    } else if node_type == NodeType::Cut {
-        ctx.shared.cut_wait
-    } else {
-        0
+    let sp = match split {
+        Some(sp) => sp,
+        None => {
+            let wait = if start == 0 {
+                ctx.shared.all_wait
+            } else if node_type == NodeType::Cut {
+                ctx.shared.cut_wait
+            } else {
+                0
+            };
+            let sp = new_split(
+                std::mem::take(&mut v),
+                start,
+                max(alpha, res),
+                res,
+                best,
+                wait,
+                false,
+            );
+            // 公開は自分の置き場に積むだけで軽いので、仕事を待っているスレッドがいなくても公開しておく
+            // （待っているスレッドがいるときだけ公開すると、公開が遅れて待ち時間が増える）
+            ctx.shared.register(ctx.id, &sp);
+            sp
+        }
     };
-    let v_len = v.len();
-    let sp = Arc::new(SplitPoint {
-        parent: parent.cloned(),
-        moves: v,
-        beta,
-        depth,
-        owner: ctx.id,
-        cut: AtomicBool::new(false),
-        exhausted: AtomicBool::new(false),
-        wait,
-        open: AtomicBool::new(wait == 0),
-        state: Mutex::new(SplitState {
-            remaining: ((1u64 << v_len) - 1) as u32 & !((1u32 << start) - 1),
-            alpha: max(alpha, res),
-            res,
-            best,
-            running: 0,
-            cut: false,
-            counted: false,
-            done: 0,
-        }),
-    });
-    // 公開は自分の置き場に積むだけで軽いので、仕事を待っているスレッドがいなくても公開しておく
-    // （待っているスレッドがいるときだけ公開すると、公開が遅れて待ち時間が増える）
-    ctx.shared.register(ctx.id, &sp);
     loop {
         let Some((index, a)) = sp.take_move(&ctx.shared) else {
             break;
@@ -475,7 +611,7 @@ fn ybwc_body<Eval: Evaluator>(
         let epoch = ctx.shared.epoch.load(Ordering::SeqCst);
         {
             let st = lock_spin(&sp.state);
-            if st.cut || st.running == 0 {
+            if st.cut || (st.running == 0 && st.remaining == 0) {
                 break;
             }
         }
@@ -533,7 +669,23 @@ fn ybwc_intro<Eval: Evaluator>(
         CacheLookupResult::Cut(v) => return Some((v, None)),
         CacheLookupResult::NoCut(l, u, b) => (l, u, b),
     };
-    let (res, best) = ybwc_body(ctx, parent, board, (alpha, beta), passed, depth, node_type, old_best)?;
+    let pv_estimate =
+        if node_type == NodeType::Pv && ctx.solve_obj.params.ybwc_pv_split && ctx.solve_obj.selective.is_none() {
+            hint_value(&ctx.solve_obj, board)
+        } else {
+            None
+        };
+    let (res, best) = ybwc_body(
+        ctx,
+        parent,
+        board,
+        (alpha, beta),
+        passed,
+        depth,
+        node_type,
+        old_best,
+        pv_estimate,
+    )?;
     if rem >= ctx.solve_obj.params.res_cache_limit {
         update_upper(
             &ctx.solve_obj,

@@ -17,8 +17,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::cmp::{max, min};
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +62,9 @@ pub struct SearchParams {
     /// YBWC: 長男を待たずに分割した局面は、手がこの数だけ失敗するまで、
     /// ほかに手伝える分割点が無いスレッドにしか手を配らない
     pub ybwc_all_wait: usize,
+    /// YBWC: PV の局面で、前のパス（事前パス）が求めた値を見積もりにして、
+    /// 弟の手を長男と並行に探索する
+    pub ybwc_pv_split: bool,
     /// YBWC: 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
     pub ybwc_spin_us: u64,
     /// move ordering で評価値が最善手より大きく劣る手を探索しない（完全読みではなくなる）
@@ -109,6 +112,7 @@ impl Default for SearchParams {
             ybwc_split_all: true,
             ybwc_cut_wait: 2,
             ybwc_all_wait: 1,
+            ybwc_pv_split: true,
             ybwc_spin_us: 10000,
             reduce: false,
             parallel_depth_limit: 16,
@@ -426,6 +430,13 @@ pub fn lookup_upper<Eval: Evaluator>(
     }
 }
 
+/// 前のパス（事前パス）が求めた局面の値。値が1つに決まっていたときだけ返す
+pub fn hint_value<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, board: Board) -> Option<i8> {
+    let cache = solve_obj.hint_cache.get(board)?;
+    let same_pass = solve_obj.selective.is_some() && cache.generation == solve_obj.hint_generation;
+    (!same_pass && cache.lower == cache.upper).then_some(cache.lower)
+}
+
 /// lookup_upper で引いた局面の結果を書く。range は lookup_upper が返した上下界
 pub fn update_upper<Eval: Evaluator>(
     solve_obj: &SolveObj<Eval>,
@@ -439,16 +450,35 @@ pub fn update_upper<Eval: Evaluator>(
     // 次にこの局面を探索するとき最初に試す手としては当てにならないので、残さない
     let best = if res > alpha { best } else { None };
     if solve_obj.selective.is_some() {
-        let record = make_record(solve_obj.hint_generation, board, res, best, (alpha, beta), range);
+        let record = make_record(
+            solve_obj.hint_generation,
+            board,
+            res,
+            best,
+            (alpha, beta),
+            range,
+        );
         solve_obj.hint_cache.update_generation(record);
     } else {
-        update_table(&solve_obj.res_cache, solve_obj.cache_generation, board, res, best, (alpha, beta), range);
+        update_table(
+            &solve_obj.res_cache,
+            solve_obj.cache_generation,
+            board,
+            res,
+            best,
+            (alpha, beta),
+            range,
+        );
     }
 }
 
 /// 事前パスで、局面の評価値探索の値 estimate（手番側から見た値）が null window (alpha, alpha + 1) から
 /// マージン以上離れていたら、探索せずに返す結果
-pub fn selective_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, estimate: i16, (alpha, beta): (i8, i8)) -> Option<i8> {
+pub fn selective_cut<Eval: Evaluator>(
+    solve_obj: &SolveObj<Eval>,
+    estimate: i16,
+    (alpha, beta): (i8, i8),
+) -> Option<i8> {
     let margin = solve_obj.selective?;
     if beta as i16 - alpha as i16 != 1 {
         return None;
