@@ -384,6 +384,9 @@ fn ybwc_body<Eval: Evaluator>(
     node_type: NodeType,
     old_best: Option<Hand>,
 ) -> Option<(i8, Option<Hand>)> {
+    if let Some((res, pos)) = etc_cut(&ctx.solve_obj, board, beta) {
+        return Some((res, Some(pos)));
+    }
     let (v, estimate) = move_ordering_impl(&mut ctx.solve_obj, board, old_best);
     if let Some(estimate) = estimate
         && let Some(res) = selective_cut(&ctx.solve_obj, estimate, (alpha, beta))
