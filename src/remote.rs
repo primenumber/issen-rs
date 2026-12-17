@@ -61,6 +61,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stability_cut_limit: 8,
         ffs_ordering_limit: 6,
         static_ordering_limit: 5,
+        pin_threads: false,
         lane_search_limit: 0,
         lane_move_ordering: 3,
     };

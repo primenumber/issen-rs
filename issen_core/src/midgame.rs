@@ -8,7 +8,6 @@ use crate::table::*;
 use std::cmp::max;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::thread;
 
 // 並列部分で探索中の局面の印。局面のハッシュで引くカウンタの配列で、
 // 値はその位置の局面を探索しているスレッド数。
@@ -48,8 +47,8 @@ impl SearchingTable {
     }
 }
 
-struct ABDADAContext<Eval: Evaluator> {
-    solve_obj: SolveObj<Eval>,
+struct ABDADAContext<'a, Eval: Evaluator> {
+    solve_obj: &'a mut SolveObj<Eval>,
     // 並列部分で探索中の局面
     cs_hash: Arc<SearchingTable>,
     finished: Arc<AtomicBool>,
@@ -79,7 +78,7 @@ fn decided_by_table(res_cache: &ResCacheTable, board: Board, alpha: i8, beta: i8
 }
 
 // 子の探索が None で戻ったときの処理。自分の局面が打ち切り先ならその結果を返し、そうでなければ None を伝える
-fn resolve_abort<Eval: Evaluator>(ctx: &mut ABDADAContext<Eval>, my_index: usize) -> Option<(i8, Option<Hand>)> {
+fn resolve_abort<Eval: Evaluator>(ctx: &mut ABDADAContext<'_, Eval>, my_index: usize) -> Option<(i8, Option<Hand>)> {
     match ctx.abort {
         Some((index, res, best)) if index == my_index => {
             ctx.abort = None;
@@ -90,7 +89,7 @@ fn resolve_abort<Eval: Evaluator>(ctx: &mut ABDADAContext<Eval>, my_index: usize
 }
 
 // 下界を共有置換表に書いて、ほかのスレッドに伝える
-fn publish_lower<Eval: Evaluator>(ctx: &ABDADAContext<Eval>, board: Board, lower: i8, best: Option<Hand>) {
+fn publish_lower<Eval: Evaluator>(ctx: &ABDADAContext<'_, Eval>, board: Board, lower: i8, best: Option<Hand>) {
     update_table(
         &ctx.solve_obj.res_cache,
         ctx.solve_obj.cache_generation,
@@ -103,7 +102,7 @@ fn publish_lower<Eval: Evaluator>(ctx: &ABDADAContext<Eval>, board: Board, lower
 }
 
 fn simplified_abdada_body<Eval: Evaluator>(
-    ctx: &mut ABDADAContext<Eval>,
+    ctx: &mut ABDADAContext<'_, Eval>,
     board: Board,
     (mut alpha, beta): (i8, i8),
     passed: bool,
@@ -223,7 +222,7 @@ fn simplified_abdada_body<Eval: Evaluator>(
 }
 
 fn simplified_abdada_intro<Eval: Evaluator>(
-    ctx: &mut ABDADAContext<Eval>,
+    ctx: &mut ABDADAContext<'_, Eval>,
     board: Board,
     (mut alpha, mut beta): (i8, i8),
     passed: bool,
@@ -284,41 +283,31 @@ pub fn simplified_abdada<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
-    thread::scope(|s| {
-        let mut handles = Vec::new();
-        let cs_hash = Arc::new(SearchingTable::new());
-        let finished = Arc::new(AtomicBool::new(false));
-        let num_threads = num_threads.unwrap_or(num_cpus::get());
-        for _ in 0..num_threads {
-            let solve_obj = solve_obj.clone();
-            let cs_hash = cs_hash.clone();
-            let finished = finished.clone();
-            let finished2 = finished.clone();
-            handles.push(s.spawn(move || {
-                let mut ctx = ABDADAContext {
-                    solve_obj,
-                    cs_hash,
-                    finished,
-                    stats: SolveStat::zero(),
-                    path: Vec::new(),
-                    abort: None,
-                };
-                let res = simplified_abdada_intro(&mut ctx, board, (alpha, beta), passed, depth);
-                finished2.store(true, Ordering::SeqCst);
-                (res, ctx.stats)
-            }));
+    let num_threads = num_threads.unwrap_or(num_cpus::get());
+    let cs_hash = Arc::new(SearchingTable::new());
+    let finished = Arc::new(AtomicBool::new(false));
+    let results = solve_obj.run_workers(num_threads, |_, solve_obj| {
+        let mut ctx = ABDADAContext {
+            solve_obj,
+            cs_hash: cs_hash.clone(),
+            finished: finished.clone(),
+            stats: SolveStat::zero(),
+            path: Vec::new(),
+            abort: None,
+        };
+        let res = simplified_abdada_intro(&mut ctx, board, (alpha, beta), passed, depth);
+        finished.store(true, Ordering::SeqCst);
+        (res, ctx.stats)
+    });
+    let mut stat = SolveStat::zero();
+    let mut res = -(BOARD_SIZE as i8);
+    let mut best = None;
+    for (tres, tstat) in results {
+        stat.merge(tstat);
+        if let Some((tscore, tbest)) = tres {
+            res = tscore;
+            best = tbest;
         }
-        let mut stat = SolveStat::zero();
-        let mut res = -(BOARD_SIZE as i8);
-        let mut best = None;
-        for h in handles {
-            let (tres, tstat) = h.join().unwrap();
-            stat.merge(tstat);
-            if let Some((tscore, tbest)) = tres {
-                res = tscore;
-                best = tbest;
-            }
-        }
-        (res, best, stat)
-    })
+    }
+    (res, best, stat)
 }

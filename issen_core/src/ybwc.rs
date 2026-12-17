@@ -282,8 +282,8 @@ impl Shared {
 pub static WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
 pub static WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
-struct YBWCContext<Eval: Evaluator> {
-    solve_obj: SolveObj<Eval>,
+struct YBWCContext<'a, Eval: Evaluator> {
+    solve_obj: &'a mut SolveObj<Eval>,
     shared: Arc<Shared>,
     id: usize,
     stats: SolveStat,
@@ -292,7 +292,7 @@ struct YBWCContext<Eval: Evaluator> {
 }
 
 // 探索が終わったか、祖先の分割点でカットが見つかっていたら true
-fn aborted<Eval: Evaluator>(ctx: &YBWCContext<Eval>, mut sp: Option<&Arc<SplitPoint>>) -> bool {
+fn aborted<Eval: Evaluator>(ctx: &YBWCContext<'_, Eval>, mut sp: Option<&Arc<SplitPoint>>) -> bool {
     if ctx.shared.finished.load(Ordering::Relaxed) {
         return true;
     }
@@ -306,7 +306,7 @@ fn aborted<Eval: Evaluator>(ctx: &YBWCContext<Eval>, mut sp: Option<&Arc<SplitPo
 }
 
 // 分割点から取った手を探索して、結果を分割点に反映する。打ち切られたら false
-fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<Eval>, sp: &Arc<SplitPoint>, index: usize, alpha: i8) -> bool {
+fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoint>, index: usize, alpha: i8) -> bool {
     let (pos, next) = sp.moves[index];
     let beta = sp.beta;
     let result = (|| {
@@ -376,7 +376,7 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<Eval>, sp: &Arc<SplitPoint>, 
 }
 
 fn ybwc_body<Eval: Evaluator>(
-    ctx: &mut YBWCContext<Eval>,
+    ctx: &mut YBWCContext<'_, Eval>,
     parent: Option<&Arc<SplitPoint>>,
     board: Board,
     (alpha, beta): (i8, i8),
@@ -494,7 +494,7 @@ fn ybwc_body<Eval: Evaluator>(
 }
 
 fn ybwc_intro<Eval: Evaluator>(
-    ctx: &mut YBWCContext<Eval>,
+    ctx: &mut YBWCContext<'_, Eval>,
     parent: Option<&Arc<SplitPoint>>,
     board: Board,
     (mut alpha, mut beta): (i8, i8),
@@ -537,7 +537,7 @@ fn ybwc_intro<Eval: Evaluator>(
     Some((res, best))
 }
 
-fn helper_loop<Eval: Evaluator>(ctx: &mut YBWCContext<Eval>) {
+fn helper_loop<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>) {
     while !ctx.shared.finished.load(Ordering::SeqCst) {
         let epoch = ctx.shared.epoch.load(Ordering::SeqCst);
         let idle_start = Instant::now();
@@ -587,62 +587,54 @@ pub fn ybwc<Eval: Evaluator>(
         cut_wait: solve_obj.params.ybwc_cut_wait,
         all_wait: solve_obj.params.ybwc_all_wait,
     });
-    thread::scope(|s| {
-        let mut handles = Vec::new();
-        for id in 0..num_threads {
-            let solve_obj = solve_obj.clone();
-            let shared = shared.clone();
-            handles.push(s.spawn(move || {
-                shared.threads[id].set(thread::current()).unwrap();
-                let mut ctx = YBWCContext {
-                    solve_obj,
-                    shared,
-                    id,
-                    stats: SolveStat::zero(),
-                    wait_nanos: 0,
-                    wait_count: 0,
-                };
-                let res = if id == 0 {
-                    let node_type = if beta as i16 - alpha as i16 > 1 {
-                        NodeType::Pv
-                    } else {
-                        NodeType::Cut
-                    };
-                    let res = ybwc_intro(
-                        &mut ctx,
-                        None,
-                        board,
-                        (alpha, beta),
-                        passed,
-                        depth,
-                        node_type,
-                    );
-                    ctx.shared.finished.store(true, Ordering::SeqCst);
-                    ctx.shared.epoch.fetch_add(1, Ordering::SeqCst);
-                    for i in 0..ctx.shared.threads.len() {
-                        ctx.shared.unpark(i);
-                    }
-                    res
-                } else {
-                    helper_loop(&mut ctx);
-                    None
-                };
-                WAIT_NANOS.fetch_add(ctx.wait_nanos, Ordering::Relaxed);
-                WAIT_COUNT.fetch_add(ctx.wait_count, Ordering::Relaxed);
-                (res, ctx.stats)
-            }));
-        }
-        let mut stat = SolveStat::zero();
-        let mut res = -(BOARD_SIZE as i8);
-        let mut best = None;
-        for h in handles {
-            let (tres, tstat) = h.join().unwrap();
-            stat.merge(tstat);
-            if let Some((tscore, tbest)) = tres {
-                res = tscore;
-                best = tbest;
+    let results = solve_obj.run_workers(num_threads, |id, solve_obj| {
+        shared.threads[id].set(thread::current()).unwrap();
+        let mut ctx = YBWCContext {
+            solve_obj,
+            shared: shared.clone(),
+            id,
+            stats: SolveStat::zero(),
+            wait_nanos: 0,
+            wait_count: 0,
+        };
+        let res = if id == 0 {
+            let node_type = if beta as i16 - alpha as i16 > 1 {
+                NodeType::Pv
+            } else {
+                NodeType::Cut
+            };
+            let res = ybwc_intro(
+                &mut ctx,
+                None,
+                board,
+                (alpha, beta),
+                passed,
+                depth,
+                node_type,
+            );
+            ctx.shared.finished.store(true, Ordering::SeqCst);
+            ctx.shared.epoch.fetch_add(1, Ordering::SeqCst);
+            for i in 0..ctx.shared.threads.len() {
+                ctx.shared.unpark(i);
             }
+            res
+        } else {
+            helper_loop(&mut ctx);
+            None
+        };
+        WAIT_NANOS.fetch_add(ctx.wait_nanos, Ordering::Relaxed);
+        WAIT_COUNT.fetch_add(ctx.wait_count, Ordering::Relaxed);
+        (res, ctx.stats)
+    });
+    let mut stat = SolveStat::zero();
+    let mut res = -(BOARD_SIZE as i8);
+    let mut best = None;
+    for (tres, tstat) in results {
+        stat.merge(tstat);
+        if let Some((tscore, tbest)) = tres {
+            res = tscore;
+            best = tbest;
         }
-        (res, best, stat)
-    })
+    }
+    (res, best, stat)
 }
