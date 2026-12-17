@@ -359,8 +359,13 @@ fn solve_inner_impl<Eval: Evaluator>(
             }
         }
         if rem < solve_obj.params.local_res_cache_limit {
-            fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat)
-        } else if rem < solve_obj.params.res_cache_limit {
+            return fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat);
+        }
+        // 並列探索が終わっていたら打ち切る。このあとの戻り値には意味が無いので、置換表には書かない
+        if solve_obj.check_stop() {
+            return 0;
+        }
+        if rem < solve_obj.params.res_cache_limit {
             let hash = board_hash(board);
             let res_cache = solve_obj.local_res_cache.get(board, hash);
             let lookup_result = make_lookup_result(res_cache, (&mut alpha, &mut beta));
@@ -369,6 +374,9 @@ fn solve_inner_impl<Eval: Evaluator>(
                 CacheLookupResult::NoCut(l, u, _) => (l, u),
             };
             let res = fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat);
+            if solve_obj.stopped {
+                return res;
+            }
             let record = make_record(
                 solve_obj.local_cache_generation,
                 board,
@@ -385,6 +393,9 @@ fn solve_inner_impl<Eval: Evaluator>(
                 CacheLookupResult::NoCut(l, u, _) => (l, u),
             };
             let res = fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat);
+            if solve_obj.stopped {
+                return res;
+            }
             update_table(
                 &solve_obj.res_cache,
                 solve_obj.cache_generation,
@@ -401,7 +412,7 @@ fn solve_inner_impl<Eval: Evaluator>(
                 CacheLookupResult::NoCut(l, u, b) => (l, u, b),
             };
             let (res, best) = move_ordering_by_eval(solve_obj, board, (alpha, beta), passed, old_best, stat);
-            if rem >= solve_obj.params.res_cache_limit {
+            if rem >= solve_obj.params.res_cache_limit && !solve_obj.stopped {
                 update_table(
                     &solve_obj.res_cache,
                     solve_obj.cache_generation,
