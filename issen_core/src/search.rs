@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::{max, min};
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +142,11 @@ pub struct SolveObj<Eval: Evaluator> {
     pub params: SearchParams,
     pub cache_generation: u32,
     pub local_cache_generation: u32,
+    // 並列探索が終わったことを知らせる印（YBWC が探索のあいだだけ設定する）。
+    // 逐次探索（solve_inner）は、置換表を使う局面に入るたびにこれを見て、立っていたら打ち切る
+    pub(crate) stop: Option<Arc<AtomicBool>>,
+    // 打ち切ったら true。このとき solve_inner の戻り値には意味が無い
+    pub(crate) stopped: bool,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
     // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
     // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
@@ -177,6 +183,8 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             params: self.params.clone(),
             cache_generation: self.cache_generation.clone(),
             local_cache_generation: self.local_cache_generation.clone(),
+            stop: None,
+            stopped: false,
             ordering_searcher: self.ordering_searcher.clone(),
             pool: None,
         }
@@ -221,9 +229,22 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             params,
             cache_generation,
             local_cache_generation: 0,
+            stop: None,
+            stopped: false,
             ordering_searcher,
             pool: None,
         }
+    }
+
+    /// 探索を打ち切るべきなら true を返す
+    #[inline]
+    pub(crate) fn check_stop(&mut self) -> bool {
+        if let Some(stop) = &self.stop
+            && stop.load(Ordering::Relaxed)
+        {
+            self.stopped = true;
+        }
+        self.stopped
     }
 
     /// 並列探索のスレッド num_threads 本のそれぞれで f(スレッド番号, スレッドのコンテキスト) を実行し、

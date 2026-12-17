@@ -145,7 +145,7 @@ struct Shared {
     // 寝ている（寝ようとしている）スレッドの番号と、その数の写し
     parked: Mutex<Vec<usize>>,
     nparked: AtomicUsize,
-    finished: AtomicBool,
+    finished: Arc<AtomicBool>,
     // 分割点の公開と、持ち主を起こす出来事のたびに増える。待っているスレッドが見る
     epoch: AtomicUsize,
     threads: Vec<OnceLock<Thread>>,
@@ -507,6 +507,9 @@ fn ybwc_intro<Eval: Evaluator>(
         let (res, stat) = solve_inner(&mut ctx.solve_obj, board, (alpha, beta), passed);
         ctx.stats.merge(stat);
         ctx.solve_obj.local_cache_generation += 1;
+        if ctx.solve_obj.stopped {
+            return None;
+        }
         return Some((res, None));
     }
     if aborted(ctx, parent) {
@@ -579,7 +582,7 @@ pub fn ybwc<Eval: Evaluator>(
             .collect(),
         parked: Mutex::new(Vec::new()),
         nparked: AtomicUsize::new(0),
-        finished: AtomicBool::new(false),
+        finished: Arc::new(AtomicBool::new(false)),
         epoch: AtomicUsize::new(0),
         threads: (0..num_threads).map(|_| OnceLock::new()).collect(),
         spin: Duration::from_micros(solve_obj.params.ybwc_spin_us),
@@ -589,6 +592,10 @@ pub fn ybwc<Eval: Evaluator>(
     });
     let results = solve_obj.run_workers(num_threads, |id, solve_obj| {
         shared.threads[id].set(thread::current()).unwrap();
+        // 探索が終わったら、ほかのスレッドが逐次探索の途中でも打ち切れるようにする
+        // （ルートを探索するスレッド 0 は、自分が終わるまで finished を立てないので打ち切られない）
+        solve_obj.stop = Some(shared.finished.clone());
+        solve_obj.stopped = false;
         let mut ctx = YBWCContext {
             solve_obj,
             shared: shared.clone(),
@@ -624,6 +631,8 @@ pub fn ybwc<Eval: Evaluator>(
         };
         WAIT_NANOS.fetch_add(ctx.wait_nanos, Ordering::Relaxed);
         WAIT_COUNT.fetch_add(ctx.wait_count, Ordering::Relaxed);
+        ctx.solve_obj.stop = None;
+        ctx.solve_obj.stopped = false;
         (res, ctx.stats)
     });
     let mut stat = SolveStat::zero();
