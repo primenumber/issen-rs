@@ -277,6 +277,9 @@ fn move_ordering_by_eval<Eval: Evaluator>(
     old_best: Option<Hand>,
     stat: &mut SolveStat,
 ) -> (i8, Option<Hand>) {
+    if let Some((res, pos)) = etc_cut(solve_obj, board, beta) {
+        return (res, Some(pos));
+    }
     let (v, estimate) = move_ordering_impl(solve_obj, board, old_best);
     if let Some(estimate) = estimate
         && let Some(res) = selective_cut(solve_obj, estimate, (alpha, beta))

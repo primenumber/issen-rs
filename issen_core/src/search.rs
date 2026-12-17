@@ -464,6 +464,27 @@ pub fn selective_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, estimate: i16,
     }
 }
 
+/// Enhanced transposition cutoff: 子局面の置換表の上界だけで beta カットできるなら、その結果と手を返す。
+/// 手の並べ替え（評価値探索）より前に呼んで、並べ替えごと省く。
+/// 事前パスでは、完全読みの上界に加えて、同じパスが hint_cache に書いた上界も使う
+pub fn etc_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, board: Board, beta: i8) -> Option<(i8, Hand)> {
+    for (next, pos) in board.next_iter() {
+        if let Some(cache) = solve_obj.res_cache.get(next)
+            && -cache.upper >= beta
+        {
+            return Some((-cache.upper, pos));
+        }
+        if solve_obj.selective.is_some()
+            && let Some(cache) = solve_obj.hint_cache.get(next)
+            && cache.generation == solve_obj.hint_generation
+            && -cache.upper >= beta
+        {
+            return Some((-cache.upper, pos));
+        }
+    }
+    None
+}
+
 pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
     let (bits_me, bits_op) = board.stable_partial();
     let lower = 2 * popcnt(bits_me) - BOARD_SIZE as i8;
