@@ -209,7 +209,12 @@ fn fastest_first<Eval: Evaluator>(
     // 並べ替えのキー: 上位 8 ビットが weighted_mobility、下位 8 ビットが nexts の添字。
     // 添字が一意なので、同じ weighted_mobility の手は生成順のまま並ぶ（安定ソートと同じ順序になる）
     let mut order = ArrayVec::<u32, MAX_FFS_NEXT>::new();
+    // 子局面が共有置換表を引くなら、並べ替えているあいだにクラスタを読み込み始めておく
+    let prefetch_children = popcnt(board.empty()) > solve_obj.params.res_cache_limit;
     for (next, _pos) in board.next_iter_with_mobility(mobility) {
+        if prefetch_children {
+            solve_obj.res_cache.prefetch(next);
+        }
         let next_mobility = next.mobility_bits();
         let weighted = weighted_mobility_from_bits(next_mobility);
         order.push(((weighted as u32) << 8) | nexts.len() as u32);

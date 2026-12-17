@@ -394,6 +394,20 @@ impl ResCacheTable {
         unsafe { self.clusters.get_unchecked(index) }
     }
 
+    /// board のクラスタをキャッシュに読み込み始める。少しあとで get する局面に使う
+    #[inline]
+    pub fn prefetch(&self, board: Board) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let ptr = self.cluster(board) as *const AtomicResCluster as *const i8;
+            _mm_prefetch::<_MM_HINT_T0>(ptr);
+            _mm_prefetch::<_MM_HINT_T0>(ptr.add(64));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = board;
+    }
+
     pub fn get(&self, board: Board) -> Option<ResCache> {
         self.cluster(board)
             .snapshot()?

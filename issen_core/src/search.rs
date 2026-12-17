@@ -507,7 +507,12 @@ pub fn selective_cut<Eval: Evaluator>(
 /// 手の並べ替え（評価値探索）より前に呼んで、並べ替えごと省く。
 /// 事前パスでは、完全読みの上界に加えて、同じパスが hint_cache に書いた上界も使う
 pub fn etc_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, board: Board, beta: i8) -> Option<(i8, Hand)> {
-    for (next, pos) in board.next_iter() {
+    // 子局面のクラスタは別々の場所にあるので、先に全部読み込み始めてから順に引く
+    let nexts: ArrayVec<(Board, Hand), MAX_NEXT_COUNT> = board.next_iter().collect();
+    for &(next, _) in nexts.iter() {
+        solve_obj.res_cache.prefetch(next);
+    }
+    for (next, pos) in nexts {
         if let Some(cache) = solve_obj.res_cache.get(next)
             && -cache.upper >= beta
         {
