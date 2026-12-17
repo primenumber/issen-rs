@@ -431,7 +431,8 @@ fn ybwc_body<Eval: Evaluator>(
     depth: i8,
     node_type: NodeType,
     old_best: Option<Hand>,
-    // PV の局面の値の見積もり（前のパスの結果）。あれば、弟の手をこの値の窓で長男と並行に探索する
+    // PV の局面の値の見積もり（前のパスの結果。事前パスでは、無ければ中で評価値から作る）。
+    // あれば、弟の手をこの値の窓で長男と並行に探索する
     pv_estimate: Option<i8>,
 ) -> Option<(i8, Option<Hand>)> {
     if let Some((res, pos)) = etc_cut(&ctx.solve_obj, board, beta) {
@@ -443,6 +444,17 @@ fn ybwc_body<Eval: Evaluator>(
     {
         return Some((res, Some(v[0].0)));
     }
+    // 事前パスで前のパスの値が無い局面（最初のパスなど）は、並べ替えで得た評価値を見積もりにする。
+    // 事前パスの null window 探索は評価値が窓から離れていればすぐ打ち切られるので、見積もりが外れても安い
+    let pv_estimate = match (pv_estimate, estimate) {
+        (None, Some(estimate))
+            if node_type == NodeType::Pv && ctx.solve_obj.params.ybwc_pv_split && ctx.solve_obj.selective.is_some() =>
+        {
+            let scale = ctx.solve_obj.evaluator.score_scale() as i32;
+            Some((estimate as i32).div_euclid(scale).clamp(-63, 63) as i8)
+        }
+        (pv_estimate, _) => pv_estimate,
+    };
     if v.is_empty() {
         if passed {
             return Some((board.score(), Some(Hand::Pass)));
@@ -695,7 +707,7 @@ fn ybwc_intro<Eval: Evaluator>(
         CacheLookupResult::NoCut(l, u, b) => (l, u, b),
     };
     let pv_estimate =
-        if node_type == NodeType::Pv && ctx.solve_obj.params.ybwc_pv_split && ctx.solve_obj.selective.is_none() {
+        if node_type == NodeType::Pv && ctx.solve_obj.params.ybwc_pv_split {
             hint_value(&ctx.solve_obj, board)
         } else {
             None
