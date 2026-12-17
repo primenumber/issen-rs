@@ -6,7 +6,6 @@ use crate::endgame::*;
 use crate::eval::*;
 use crate::hand::*;
 use crate::search::*;
-use crate::table::*;
 use arrayvec::ArrayVec;
 use crossbeam_utils::CachePadded;
 use parking_lot::{Mutex, MutexGuard};
@@ -383,8 +382,14 @@ fn ybwc_body<Eval: Evaluator>(
     passed: bool,
     depth: i8,
     node_type: NodeType,
+    old_best: Option<Hand>,
 ) -> Option<(i8, Option<Hand>)> {
-    let v = move_ordering_impl(&mut ctx.solve_obj, board, None);
+    let (v, estimate) = move_ordering_impl(&mut ctx.solve_obj, board, old_best);
+    if let Some(estimate) = estimate
+        && let Some(res) = selective_cut(&ctx.solve_obj, estimate, (alpha, beta))
+    {
+        return Some((res, Some(v[0].0)));
+    }
     if v.is_empty() {
         if passed {
             return Some((board.score(), Some(Hand::Pass)));
@@ -521,15 +526,14 @@ fn ybwc_intro<Eval: Evaluator>(
         CutType::MoreThanBeta(v) => return Some((v, None)),
         CutType::LessThanAlpha(v) => return Some((v, None)),
     }
-    let (lower, upper, _old_best) = match lookup_table(&mut ctx.solve_obj, board, (&mut alpha, &mut beta)) {
+    let (lower, upper, old_best) = match lookup_upper(&mut ctx.solve_obj, board, (&mut alpha, &mut beta)) {
         CacheLookupResult::Cut(v) => return Some((v, None)),
         CacheLookupResult::NoCut(l, u, b) => (l, u, b),
     };
-    let (res, best) = ybwc_body(ctx, parent, board, (alpha, beta), passed, depth, node_type)?;
+    let (res, best) = ybwc_body(ctx, parent, board, (alpha, beta), passed, depth, node_type, old_best)?;
     if rem >= ctx.solve_obj.params.res_cache_limit {
-        update_table(
-            &ctx.solve_obj.res_cache,
-            ctx.solve_obj.cache_generation,
+        update_upper(
+            &ctx.solve_obj,
             board,
             res,
             best,

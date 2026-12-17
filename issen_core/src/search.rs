@@ -85,6 +85,16 @@ pub struct SearchParams {
     pub ffs_ordering_limit: i8,
     /// 空きマスがこれ以上の局面は、マスの種類による静的な順序で手を並べる
     pub static_ordering_limit: i8,
+    /// 完全読みの前に行う選択的探索（事前パス）のマージン（石数）。書いた順に1回ずつ事前パスを行う。空なら行わない。
+    /// 事前パスでは、評価値で手を並べ替える局面（空きマスが `eval_ordering_limit` 以上）の null window 探索で、
+    /// 並べ替えに使った浅い探索の値が窓からこの石数以上離れていたら、探索せずにその側の結果を返す。
+    /// 事前パスの結果は最善手だけを別の置換表（`SolveObj::hint_cache`）に残し、
+    /// 後のパスと完全読みで最初に試す手に使う。事前パスは `parallel_algorithm` によらず YBWC で探索する。
+    /// 小さいマージンのパスは安く、空きマスの多い局面の手を当てる。最後の大きいマージンのパスは
+    /// 完全読みの 1〜3 割のノードを使うが、浅いパスが PV の手を間違えた問題（FFO #57 など）で効く
+    pub selective_margins: Vec<i8>,
+    /// ルートの空きマスがこれ以上のときだけ事前パスを行う
+    pub selective_min_empties: i8,
     /// 探索スレッド数が使える CPU の数と同じとき、スレッドを1つずつ別々の CPU へ固定する（Linux のみ）。
     /// ほかのプロセスで CPU が埋まっているマシンでは、固定しないとスレッドが同じ CPU に偏って遅くなる
     /// （nice 19 のプロセスで全 CPU が埋まった 7950X3D で、25 石空きの局面が 2〜4 割）。
@@ -110,6 +120,8 @@ impl Default for SearchParams {
             stability_cut_limit: 8,
             ffs_ordering_limit: 6,
             static_ordering_limit: 5,
+            selective_margins: vec![4, 8, 16],
+            selective_min_empties: 24,
             pin_threads: true,
         }
     }
@@ -130,11 +142,18 @@ pub struct SolveObj<Eval: Evaluator> {
     pub params: SearchParams,
     pub cache_generation: u32,
     pub local_cache_generation: u32,
+    // 事前パス（選択的探索）の置換表。事前パスの結果は正確ではないので res_cache とは分けておき、
+    // 完全読みでは最善手だけを、最初に試す手として使う
+    pub hint_cache: Arc<ResCacheTable>,
+    // 事前パスの探索中なら、そのマージン（評価値の単位）。完全読みでは None
+    pub selective: Option<i32>,
     // 並列探索が終わったことを知らせる印（YBWC が探索のあいだだけ設定する）。
     // 逐次探索（solve_inner）は、置換表を使う局面に入るたびにこれを見て、立っていたら打ち切る
     pub(crate) stop: Option<Arc<AtomicBool>>,
     // 打ち切ったら true。このとき solve_inner の戻り値には意味が無い
     pub(crate) stopped: bool,
+    // 事前パスごとに変える番号。hint_cache の上下界は、同じ番号のパスが書いたものだけを使う
+    pub hint_generation: u32,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
     // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
     // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
@@ -170,8 +189,11 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             params: self.params.clone(),
             cache_generation: self.cache_generation.clone(),
             local_cache_generation: self.local_cache_generation.clone(),
+            hint_cache: self.hint_cache.clone(),
+            selective: self.selective,
             stop: None,
             stopped: false,
+            hint_generation: self.hint_generation,
             ordering_searcher: self.ordering_searcher.clone(),
             pool: None,
         }
@@ -192,8 +214,11 @@ fn sync_worker<Eval: Evaluator>(worker: &mut SolveObj<Eval>, master: &SolveObj<E
     sync_arc(&mut worker.evaluator, &master.evaluator);
     sync_arc(&mut worker.ordering_evaluator, &master.ordering_evaluator);
     sync_arc(&mut worker.last_cache, &master.last_cache);
+    sync_arc(&mut worker.hint_cache, &master.hint_cache);
     worker.params.clone_from(&master.params);
     worker.cache_generation = master.cache_generation;
+    worker.selective = master.selective;
+    worker.hint_generation = master.hint_generation;
 }
 
 impl<Eval: Evaluator> SolveObj<Eval> {
@@ -215,8 +240,11 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             params,
             cache_generation,
             local_cache_generation: 0,
+            hint_cache: Arc::new(ResCacheTable::new(1, 1 << 20)),
+            selective: None,
             stop: None,
             stopped: false,
+            hint_generation: 0,
             ordering_searcher,
             pool: None,
         }
@@ -370,6 +398,72 @@ pub fn lookup_table<Eval: Evaluator>(
     make_lookup_result(res_cache, (alpha, beta))
 }
 
+/// 評価値で手を並べ替える局面（空きマスが多い局面）の置換表を引く。
+/// 事前パスでは hint_cache を使う。完全読みでは res_cache を使い、最善手が無ければ hint_cache のものを返す
+pub fn lookup_upper<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (&mut i8, &mut i8),
+) -> CacheLookupResult {
+    if solve_obj.selective.is_some() {
+        return match solve_obj.hint_cache.get(board) {
+            // ほかのパス（マージンが違う）の上下界は使わず、最善手だけを使う
+            Some(cache) if cache.generation != solve_obj.hint_generation => {
+                CacheLookupResult::NoCut(-(BOARD_SIZE as i8), BOARD_SIZE as i8, cache.best.unpack())
+            }
+            cache => make_lookup_result(cache, (alpha, beta)),
+        };
+    }
+    match lookup_table(solve_obj, board, (alpha, beta)) {
+        CacheLookupResult::NoCut(lower, upper, None) => {
+            let hint = solve_obj
+                .hint_cache
+                .get(board)
+                .and_then(|cache| cache.best.unpack());
+            CacheLookupResult::NoCut(lower, upper, hint)
+        }
+        result => result,
+    }
+}
+
+/// lookup_upper で引いた局面の結果を書く。range は lookup_upper が返した上下界
+pub fn update_upper<Eval: Evaluator>(
+    solve_obj: &SolveObj<Eval>,
+    board: Board,
+    res: i8,
+    best: Option<Hand>,
+    (alpha, beta): (i8, i8),
+    range: (i8, i8),
+) {
+    // fail-low のときの best は、どの手もカットできなかった中で上界がいちばん高かった手にすぎない。
+    // 次にこの局面を探索するとき最初に試す手としては当てにならないので、残さない
+    let best = if res > alpha { best } else { None };
+    if solve_obj.selective.is_some() {
+        let record = make_record(solve_obj.hint_generation, board, res, best, (alpha, beta), range);
+        solve_obj.hint_cache.update_generation(record);
+    } else {
+        update_table(&solve_obj.res_cache, solve_obj.cache_generation, board, res, best, (alpha, beta), range);
+    }
+}
+
+/// 事前パスで、局面の評価値探索の値 estimate（手番側から見た値）が null window (alpha, alpha + 1) から
+/// マージン以上離れていたら、探索せずに返す結果
+pub fn selective_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, estimate: i16, (alpha, beta): (i8, i8)) -> Option<i8> {
+    let margin = solve_obj.selective?;
+    if beta as i16 - alpha as i16 != 1 {
+        return None;
+    }
+    let scale = solve_obj.evaluator.score_scale() as i32;
+    let estimate = estimate as i32;
+    if estimate >= beta as i32 * scale + margin {
+        Some(beta)
+    } else if estimate <= alpha as i32 * scale - margin {
+        Some(alpha)
+    } else {
+        None
+    }
+}
+
 pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
     let (bits_me, bits_op) = board.stable_partial();
     let lower = 2 * popcnt(bits_me) - BOARD_SIZE as i8;
@@ -402,11 +496,13 @@ fn calc_max_depth(rem: i8) -> i8 {
 /// move_ordering_impl が返す手の最大数
 pub const MAX_NEXT_COUNT: usize = 32;
 
+/// 手を、よさそうな順に並べて返す。old_best（置換表の最善手）があれば先頭にする。
+/// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）
 pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
-    _old_best: Option<Hand>,
-) -> ArrayVec<(Hand, Board), MAX_NEXT_COUNT> {
+    old_best: Option<Hand>,
+) -> (ArrayVec<(Hand, Board), MAX_NEXT_COUNT>, Option<i16>) {
     // 子局面とその着手可能位置
     let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
     let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
@@ -490,6 +586,11 @@ pub fn move_ordering_impl<Eval: Evaluator>(
         .iter()
         .map(|&i| (hands[i as usize], children[i as usize].0))
         .collect();
+    if let Some(h) = old_best
+        && let Some(i) = result.iter().position(|&(hand, _)| hand == h)
+    {
+        result[..=i].rotate_right(1);
+    }
     if !keys.is_empty() && solve_obj.params.reduce {
         // 最善の手より評価値が大きく劣る手を探索しない
         let threshold = (keys[0] >> 8) + 16 * score_scale as i32;
@@ -499,7 +600,8 @@ pub fn move_ordering_impl<Eval: Evaluator>(
             .count();
         result.truncate(count);
     }
-    result
+    let estimate = scores[..children.len()].iter().min().map(|&score| -score);
+    (result, estimate)
 }
 
 pub fn solve<Eval: Evaluator>(
@@ -514,6 +616,29 @@ pub fn solve<Eval: Evaluator>(
     solve_parallel(solve_obj, board, (alpha, beta), passed, depth, num_threads)
 }
 
+// 完全読みの前に、選択的探索（事前パス）で hint_cache に最善手を入れておく。戻り値は事前パスの統計
+fn selective_pre_passes<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+) -> SolveStat {
+    let mut stat = SolveStat::zero();
+    if popcnt(board.empty()) < solve_obj.params.selective_min_empties {
+        return stat;
+    }
+    for margin in solve_obj.params.selective_margins.clone() {
+        solve_obj.selective = Some(margin as i32 * solve_obj.evaluator.score_scale() as i32);
+        solve_obj.hint_generation = solve_obj.hint_generation.wrapping_add(1);
+        let (_, _, pass_stat) = ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+        stat.merge(pass_stat);
+    }
+    solve_obj.selective = None;
+    stat
+}
+
 fn solve_parallel<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
@@ -522,10 +647,13 @@ fn solve_parallel<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
-    match solve_obj.params.parallel_algorithm {
+    let pre_stat = selective_pre_passes(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+    let (res, best, mut stat) = match solve_obj.params.parallel_algorithm {
         ParallelAlgorithm::Abdada => simplified_abdada(solve_obj, board, (alpha, beta), passed, depth, num_threads),
         ParallelAlgorithm::Ybwc => ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads),
-    }
+    };
+    stat.merge(pre_stat);
+    (res, best, stat)
 }
 
 // num_threads: number of searching threads, use number of cpus when None

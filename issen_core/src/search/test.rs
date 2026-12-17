@@ -159,9 +159,86 @@ fn bench_move_ordering(b: &mut Bencher) {
     b.iter(|| {
         let mut sum = 0;
         for &(board, _desired) in dataset.iter() {
-            let nexts = move_ordering_impl(&mut obj, board, None);
+            let (nexts, _) = move_ordering_impl(&mut obj, board, None);
             sum += nexts.len();
         }
         sum
     });
+}
+
+// 事前パス（選択的探索）を行っても、完全読みの結果が変わらないこと。
+// 並列部分を空きマスの少ない局面まで広げて、事前パスでのカットと、ヒントの手を先に試す経路を通す
+fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm) {
+    let mut solve_obj = setup_for_test();
+    solve_obj.params.parallel_algorithm = algorithm;
+    solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.res_cache_limit = 5;
+    solve_obj.params.selective_margins = vec![2, 6];
+    solve_obj.params.selective_min_empties = 0;
+    let dataset = load_stress_test_set();
+    let mut hinted = 0;
+    for &(board, desired) in dataset.iter() {
+        solve_obj.cache_generation += 1;
+        let (res, _best, _stat) = solve(
+            &mut solve_obj,
+            &[],
+            board,
+            (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
+            false,
+            0,
+            Some(num_threads),
+        );
+        assert_eq!(res, desired);
+        if solve_obj.hint_cache.get(board).is_some() {
+            hinted += 1;
+        }
+    }
+    // 事前パスがルートの結果を hint_cache に残していること（置換表の書き込みは競合すると諦めるので、全部とは限らない）
+    assert!(hinted > dataset.len() / 2);
+}
+
+#[test]
+fn test_selective_pre_pass_single_thread() {
+    check_selective_pre_pass(1, ParallelAlgorithm::Ybwc);
+}
+
+#[test]
+fn test_selective_pre_pass_parallel() {
+    check_selective_pre_pass(8, ParallelAlgorithm::Ybwc);
+    check_selective_pre_pass(8, ParallelAlgorithm::Abdada);
+}
+
+// 事前パスの上下界は、同じパスが書いたものだけを使うこと
+#[test]
+fn test_hint_cache_generation() {
+    let mut solve_obj = setup_for_test();
+    let board = load_stress_test_set()[0].0;
+    solve_obj.selective = Some(0);
+    solve_obj.hint_generation = 1;
+    update_upper(&solve_obj, board, 10, Some(Hand::Play(3)), (0, 1), (-64, 64));
+    // 同じパスからは下界が見える
+    let (mut alpha, mut beta) = (4, 5);
+    assert_eq!(
+        lookup_upper(&mut solve_obj, board, (&mut alpha, &mut beta)),
+        CacheLookupResult::Cut(10)
+    );
+    // 別のパスからは最善手だけが見える
+    solve_obj.hint_generation = 2;
+    let (mut alpha, mut beta) = (4, 5);
+    assert_eq!(
+        lookup_upper(&mut solve_obj, board, (&mut alpha, &mut beta)),
+        CacheLookupResult::NoCut(-64, 64, Some(Hand::Play(3)))
+    );
+    // 別のパスが書くと上下界は置き換わり、最善手は、新しいほうに無ければ残る
+    update_upper(&solve_obj, board, -6, None, (0, 1), (-64, 64));
+    let cache = solve_obj.hint_cache.get(board).unwrap();
+    assert_eq!((cache.lower, cache.upper), (-64, -6));
+    assert_eq!(cache.best.unpack(), Some(Hand::Play(3)));
+    // 完全読みでは、事前パスの上下界を使わず、最善手だけを使う
+    solve_obj.selective = None;
+    let (mut alpha, mut beta) = (4, 5);
+    assert_eq!(
+        lookup_upper(&mut solve_obj, board, (&mut alpha, &mut beta)),
+        CacheLookupResult::NoCut(-64, 64, Some(Hand::Play(3)))
+    );
 }
