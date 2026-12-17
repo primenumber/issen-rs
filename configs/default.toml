@@ -36,6 +36,8 @@ parallel_algorithm = "ybwc"
 # 以下の ybwc_... は parallel_algorithm = "ybwc" のときだけ使う。
 # 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
 ybwc_split_all = true
+# 仕事が無いスレッドが、まだ閉じている分割点（ybwc_cut_wait・ybwc_all_wait 待ち）の手を先読みする
+ybwc_help_closed = true
 # カットされる見込みの局面（CUT ノード）は、長男のあと弟がこの数だけ失敗するまで、
 # ほかに手伝える分割点が無いスレッドにしか手を配らない。
 # 既定の値（ybwc_cut_wait = 2、ybwc_all_wait = 1）は 64 スレッド以下で最良。

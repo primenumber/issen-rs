@@ -54,6 +54,8 @@ pub struct SearchParams {
     pub parallel_algorithm: ParallelAlgorithm,
     /// YBWC: 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
     pub ybwc_split_all: bool,
+    /// YBWC: 仕事が無いスレッドが、まだ閉じている分割点（`ybwc_cut_wait`・`ybwc_all_wait` 待ち）の手を先読みする
+    pub ybwc_help_closed: bool,
     /// YBWC: カットされる見込みの局面（CUT ノード）は、長男のあと弟がこの数だけ失敗するまで、
     /// ほかに手伝える分割点が無いスレッドにしか手を配らない。
     /// 既定の値（`ybwc_cut_wait` 2、`ybwc_all_wait` 1）は 64 スレッド以下で最良。
@@ -110,6 +112,7 @@ impl Default for SearchParams {
         SearchParams {
             parallel_algorithm: ParallelAlgorithm::Ybwc,
             ybwc_split_all: true,
+            ybwc_help_closed: true,
             ybwc_cut_wait: 2,
             ybwc_all_wait: 1,
             ybwc_pv_split: true,

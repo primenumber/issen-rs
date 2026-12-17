@@ -173,6 +173,8 @@ struct Shared {
     threads: Vec<OnceLock<Thread>>,
     spin: Duration,
     split_all: bool,
+    // 閉じている分割点を、開いているものが無いときに手伝う
+    help_closed: bool,
     cut_wait: usize,
     all_wait: usize,
 }
@@ -243,6 +245,9 @@ impl Shared {
                     }
                     // 閉じている分割点は、開いているものが無いときだけ手伝う
                     let closed = !sp.open.load(Ordering::Relaxed);
+                    if closed && !self.help_closed {
+                        continue;
+                    }
                     let key = (closed, sp.depth);
                     if key >= chosen_key {
                         continue;
@@ -783,6 +788,7 @@ pub fn ybwc<Eval: Evaluator>(
         threads: (0..num_threads).map(|_| OnceLock::new()).collect(),
         spin: Duration::from_micros(solve_obj.params.ybwc_spin_us),
         split_all: solve_obj.params.ybwc_split_all,
+        help_closed: solve_obj.params.ybwc_help_closed,
         cut_wait: solve_obj.params.ybwc_cut_wait,
         all_wait: solve_obj.params.ybwc_all_wait,
     });

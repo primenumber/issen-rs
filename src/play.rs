@@ -292,6 +292,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
     let search_params = SearchParams {
         parallel_algorithm: ParallelAlgorithm::Abdada,
         ybwc_split_all: true,
+        ybwc_help_closed: true,
         ybwc_cut_wait: 2,
         ybwc_all_wait: 1,
         ybwc_pv_split: true,
