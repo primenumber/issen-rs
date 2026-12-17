@@ -278,7 +278,12 @@ fn move_ordering_by_eval<Eval: Evaluator>(
     old_best: Option<Hand>,
     stat: &mut SolveStat,
 ) -> (i8, Option<Hand>) {
-    let v = move_ordering_impl(solve_obj, board, old_best);
+    let (v, estimate) = move_ordering_impl(solve_obj, board, old_best);
+    if let Some(estimate) = estimate
+        && let Some(res) = selective_cut(solve_obj, estimate, (alpha, beta))
+    {
+        return (res, Some(v[0].0));
+    }
     let mut res = -(BOARD_SIZE as i8);
     let mut best = None;
     stat.node_count += 1;
@@ -414,15 +419,14 @@ fn solve_inner_impl<Eval: Evaluator>(
             );
             res
         } else {
-            let (lower, upper, old_best) = match lookup_table(solve_obj, board, (&mut alpha, &mut beta)) {
+            let (lower, upper, old_best) = match lookup_upper(solve_obj, board, (&mut alpha, &mut beta)) {
                 CacheLookupResult::Cut(v) => return v,
                 CacheLookupResult::NoCut(l, u, b) => (l, u, b),
             };
             let (res, best) = move_ordering_by_eval(solve_obj, board, (alpha, beta), passed, old_best, stat);
             if rem >= solve_obj.params.res_cache_limit && !solve_obj.stopped {
-                update_table(
-                    &solve_obj.res_cache,
-                    solve_obj.cache_generation,
+                update_upper(
+                    solve_obj,
                     board,
                     res,
                     best,

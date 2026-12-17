@@ -369,6 +369,17 @@ impl ResCacheTable {
     }
 
     pub fn update(&self, new_elem: ResCache) {
+        self.update_impl(new_elem, true);
+    }
+
+    /// 同じ局面のエントリがあっても、世代が違えば上下界を引き継がずに置き換える
+    /// （世代ごとに上下界の意味が違う表で使う。最善手は、新しいエントリに無ければ引き継ぐ）
+    pub fn update_generation(&self, new_elem: ResCache) {
+        self.update_impl(new_elem, false);
+    }
+
+    #[inline]
+    fn update_impl(&self, new_elem: ResCache, merge_generations: bool) {
         let board = new_elem.board;
         let cluster = self.cluster(board);
         let Some(locked) = cluster.try_lock() else {
@@ -377,7 +388,15 @@ impl ResCacheTable {
         let elems: [ResCache; RES_CACHE_SLOTS] = std::array::from_fn(|slot| cluster.load(slot));
         if let Some(slot) = elems.iter().position(|elem| elem.has_key(board)) {
             let mut merged = elems[slot].clone();
-            merged.merge(&new_elem);
+            if merge_generations || merged.generation == new_elem.generation {
+                merged.merge(&new_elem);
+            } else {
+                let old_best = merged.best;
+                merged = new_elem.clone();
+                if merged.best.unpack().is_none() {
+                    merged.best = old_best;
+                }
+            }
             cluster.store(slot, &merged);
         } else {
             // 置き換え方は Cluster::update と同じ

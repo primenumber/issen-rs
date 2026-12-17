@@ -305,6 +305,8 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         stability_cut_limit: 8,
         ffs_ordering_limit: 6,
         static_ordering_limit: 5,
+        selective_margins: Vec::new(),
+        selective_min_empties: 20,
         pin_threads: false,
         lane_search_limit: 0,
         lane_move_ordering: 3,
