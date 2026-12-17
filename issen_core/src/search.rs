@@ -156,6 +156,8 @@ pub struct SolveObj<Eval: Evaluator> {
     pub(crate) stop: Option<Arc<AtomicBool>>,
     // 打ち切ったら true。このとき solve_inner の戻り値には意味が無い
     pub(crate) stopped: bool,
+    // 逐次探索を途中で打ち切るかを調べる関数とその引数（YBWC が、祖先の分割点のカットを伝えるのに使う）
+    pub(crate) abort_probe: Option<(usize, fn(usize) -> bool)>,
     // 事前パスごとに変える番号。hint_cache の上下界は、同じ番号のパスが書いたものだけを使う
     pub hint_generation: u32,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
@@ -197,6 +199,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             selective: self.selective,
             stop: None,
             stopped: false,
+            abort_probe: None,
             hint_generation: self.hint_generation,
             ordering_searcher: self.ordering_searcher.clone(),
             pool: None,
@@ -248,6 +251,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             selective: None,
             stop: None,
             stopped: false,
+            abort_probe: None,
             hint_generation: 0,
             ordering_searcher,
             pool: None,
@@ -259,6 +263,11 @@ impl<Eval: Evaluator> SolveObj<Eval> {
     pub(crate) fn check_stop(&mut self) -> bool {
         if let Some(stop) = &self.stop
             && stop.load(Ordering::Relaxed)
+        {
+            self.stopped = true;
+        }
+        if let Some((arg, probe)) = self.abort_probe
+            && probe(arg)
         {
             self.stopped = true;
         }

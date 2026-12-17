@@ -329,6 +329,18 @@ fn aborted<Eval: Evaluator>(ctx: &YBWCContext<'_, Eval>, mut sp: Option<&Arc<Spl
     false
 }
 
+// SolveObj::abort_probe 用。arg は &Arc<SplitPoint> のアドレス。その分割点か祖先がカットされていたら true
+fn split_point_cut(arg: usize) -> bool {
+    let mut sp = Some(unsafe { &*(arg as *const Arc<SplitPoint>) });
+    while let Some(s) = sp {
+        if s.cut.load(Ordering::Relaxed) {
+            return true;
+        }
+        sp = s.parent.as_ref();
+    }
+    false
+}
+
 // 分割点から取った手を探索して、結果を分割点に反映する。打ち切られたら false
 fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoint>, index: usize, alpha: i8) -> bool {
     let (pos, next) = sp.moves[index];
@@ -650,10 +662,21 @@ fn ybwc_intro<Eval: Evaluator>(
 ) -> Option<(i8, Option<Hand>)> {
     let rem = popcnt(board.empty());
     if depth >= ctx.solve_obj.params.parallel_depth_limit || rem < ctx.solve_obj.params.parallel_empties_limit {
+        // 逐次探索の途中でも、祖先の分割点がカットされたら打ち切る。
+        // parent はこの呼び出しのあいだ生きているので、アドレスで渡す
+        ctx.solve_obj.abort_probe = parent.map(|parent| {
+            (
+                parent as *const Arc<SplitPoint> as usize,
+                split_point_cut as fn(usize) -> bool,
+            )
+        });
         let (res, stat) = solve_inner(&mut ctx.solve_obj, board, (alpha, beta), passed);
+        ctx.solve_obj.abort_probe = None;
         ctx.stats.merge(stat);
         ctx.solve_obj.local_cache_generation += 1;
         if ctx.solve_obj.stopped {
+            // 探索全体が終わったのなら、次に check_stop が立て直す
+            ctx.solve_obj.stopped = false;
             return None;
         }
         return Some((res, None));
