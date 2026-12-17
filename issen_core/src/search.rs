@@ -262,8 +262,8 @@ impl<Eval: Evaluator> SolveObj<Eval> {
     }
 
     /// 並列探索のスレッド num_threads 本のそれぞれで f(スレッド番号, スレッドのコンテキスト) を実行し、
-    /// 結果を番号順に返す。スレッドとコンテキスト（この SolveObj の clone）は、前の探索のものを使い回す。
-    /// num_threads が 1 なら、呼び出したスレッドで、この SolveObj をコンテキストとして実行する
+    /// 結果を番号順に返す。番号 0 は呼び出したスレッドで、この SolveObj をコンテキストとして実行する。
+    /// ほかのスレッドとそのコンテキスト（この SolveObj の clone）は、前の探索のものを使い回す
     pub(crate) fn run_workers<R: Send>(
         &mut self,
         num_threads: usize,
@@ -278,9 +278,9 @@ impl<Eval: Evaluator> SolveObj<Eval> {
                 pool.for_each_context(|worker| sync_worker(worker, self));
                 pool
             }
-            _ => WorkerPool::new((0..num_threads).map(|_| self.clone()).collect(), pin),
+            _ => WorkerPool::new((1..num_threads).map(|_| self.clone()).collect(), pin),
         };
-        let results = pool.run(f);
+        let results = pool.run(self, f);
         self.pool = Some(pool);
         results
     }
