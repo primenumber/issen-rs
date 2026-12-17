@@ -109,9 +109,15 @@ impl CacheElement for ResCache {
     fn merge(&mut self, that: &Self) {
         let lower = self.lower.max(that.lower);
         let upper = self.upper.min(that.upper);
+        // 最善手は、下界を決めた側のものを残す（下界が同じなら、手を持っているほう。どちらも持っていれば元のまま）。
+        // あとから書いた側を無条件に採ると、低い下界しか示していない手で、正しい最善手を上書きしてしまう
+        let keep_best = !self.best.unpack().is_none()
+            && (self.lower > that.lower || self.lower == that.lower || that.best.unpack().is_none());
+        let best = if keep_best { self.best } else { that.best };
         *self = that.clone();
         self.lower = lower;
         self.upper = upper;
+        self.best = best;
     }
 }
 

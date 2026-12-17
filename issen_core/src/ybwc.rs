@@ -516,7 +516,9 @@ fn ybwc_body<Eval: Evaluator>(
                 Some((cres, _)) if st.cut || -cres >= estimate => {
                     let eldest_res = -cres;
                     if !st.cut {
-                        if eldest_res > st.res {
+                        // ここまでに終わった弟は、見積もり以下と分かっただけ（その値は上界）なので、
+                        // 値が並んでも最善手は長男にする
+                        if eldest_res >= st.res {
                             st.res = eldest_res;
                             st.best = Some(pos);
                         }

@@ -179,7 +179,7 @@ fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm) {
     let mut hinted = 0;
     for &(board, desired) in dataset.iter() {
         solve_obj.cache_generation += 1;
-        let (res, _best, _stat) = solve(
+        let (res, best, _stat) = solve(
             &mut solve_obj,
             &[],
             board,
@@ -189,6 +189,12 @@ fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm) {
             Some(num_threads),
         );
         assert_eq!(res, desired);
+        // 返した手が本当に最善であること（スコアが合っていても、手が違うことがありうる）
+        if let Some(Hand::Play(pos)) = best {
+            let next = board.play(pos).unwrap();
+            let (next_res, _) = crate::endgame::solve_inner(&mut solve_obj, next, (-(BOARD_SIZE as i8), BOARD_SIZE as i8), false);
+            assert_eq!(-next_res, desired, "best move {} of {:?}", pos, board);
+        }
         if solve_obj.hint_cache.get(board).is_some() {
             hinted += 1;
         }
@@ -205,6 +211,10 @@ fn test_selective_pre_pass_single_thread() {
 #[test]
 fn test_selective_pre_pass_parallel() {
     check_selective_pre_pass(8, ParallelAlgorithm::Ybwc);
+}
+
+#[test]
+fn test_selective_pre_pass_parallel_abdada() {
     check_selective_pre_pass(8, ParallelAlgorithm::Abdada);
 }
 
