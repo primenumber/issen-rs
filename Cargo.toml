@@ -28,3 +28,4 @@ thiserror = "2"
 [features]
 default = []
 slow_pext = ["issen_core/slow_pext"]
+wide_avx512 = ["issen_core/wide_avx512"]
