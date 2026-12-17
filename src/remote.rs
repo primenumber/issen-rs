@@ -61,6 +61,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stability_cut_limit: 8,
         ffs_ordering_limit: 6,
         static_ordering_limit: 5,
+        pin_threads: false,
     };
     let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
     let res_cache = Arc::new(ResCacheTable::new(256, 65536));

@@ -6,6 +6,7 @@ use crate::eval::*;
 use crate::hand::*;
 use crate::last_cache::*;
 use crate::midgame::*;
+use crate::pool::WorkerPool;
 use crate::table::*;
 use crate::think::*;
 use crate::ybwc::*;
@@ -83,6 +84,11 @@ pub struct SearchParams {
     pub ffs_ordering_limit: i8,
     /// 空きマスがこれ以上の局面は、マスの種類による静的な順序で手を並べる
     pub static_ordering_limit: i8,
+    /// 探索スレッド数が使える CPU の数と同じとき、スレッドを1つずつ別々の CPU へ固定する（Linux のみ）。
+    /// ほかのプロセスで CPU が埋まっているマシンでは、固定しないとスレッドが同じ CPU に偏って遅くなる
+    /// （nice 19 のプロセスで全 CPU が埋まった 7950X3D で、25 石空きの局面が 2〜4 割）。
+    /// スレッド数が CPU の数より少ないときは、どの CPU を使うかをスケジューラに任せる
+    pub pin_threads: bool,
 }
 
 impl Default for SearchParams {
@@ -103,6 +109,7 @@ impl Default for SearchParams {
             stability_cut_limit: 8,
             ffs_ordering_limit: 6,
             static_ordering_limit: 5,
+            pin_threads: true,
         }
     }
 }
@@ -126,6 +133,9 @@ pub struct SolveObj<Eval: Evaluator> {
     // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
     // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
     ordering_searcher: Searcher<Eval>,
+    // 並列探索のスレッドと、スレッドごとのコンテキスト（この SolveObj の clone）。
+    // 探索のたびに作ると、スレッドごとの置換表の確保と初期化で数十ミリ秒かかるので、使い回す
+    pool: Option<WorkerPool<SolveObj<Eval>>>,
 }
 
 fn make_ordering_searcher<Eval: Evaluator>(
@@ -155,8 +165,27 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             cache_generation: self.cache_generation.clone(),
             local_cache_generation: self.local_cache_generation.clone(),
             ordering_searcher: self.ordering_searcher.clone(),
+            pool: None,
         }
     }
+}
+
+fn sync_arc<T>(dst: &mut Arc<T>, src: &Arc<T>) {
+    if !Arc::ptr_eq(dst, src) {
+        *dst = src.clone();
+    }
+}
+
+// 前の探索で使ったコンテキスト worker の設定と共有の表を、master に合わせる。
+// スレッドごとの置換表の中身は残す（局面の値の上下界なので、別の探索でもそのまま使える）
+fn sync_worker<Eval: Evaluator>(worker: &mut SolveObj<Eval>, master: &SolveObj<Eval>) {
+    sync_arc(&mut worker.res_cache, &master.res_cache);
+    sync_arc(&mut worker.eval_cache, &master.eval_cache);
+    sync_arc(&mut worker.evaluator, &master.evaluator);
+    sync_arc(&mut worker.ordering_evaluator, &master.ordering_evaluator);
+    sync_arc(&mut worker.last_cache, &master.last_cache);
+    worker.params.clone_from(&master.params);
+    worker.cache_generation = master.cache_generation;
 }
 
 impl<Eval: Evaluator> SolveObj<Eval> {
@@ -179,7 +208,32 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             cache_generation,
             local_cache_generation: 0,
             ordering_searcher,
+            pool: None,
         }
+    }
+
+    /// 並列探索のスレッド num_threads 本のそれぞれで f(スレッド番号, スレッドのコンテキスト) を実行し、
+    /// 結果を番号順に返す。スレッドとコンテキスト（この SolveObj の clone）は、前の探索のものを使い回す。
+    /// num_threads が 1 なら、呼び出したスレッドで、この SolveObj をコンテキストとして実行する
+    pub(crate) fn run_workers<R: Send>(
+        &mut self,
+        num_threads: usize,
+        f: impl Fn(usize, &mut SolveObj<Eval>) -> R + Sync,
+    ) -> Vec<R> {
+        if num_threads == 1 {
+            return vec![f(0, self)];
+        }
+        let pin = self.params.pin_threads && num_threads == num_cpus::get();
+        let mut pool = match self.pool.take() {
+            Some(mut pool) if pool.len() == num_threads && pool.is_pinned() == pin => {
+                pool.for_each_context(|worker| sync_worker(worker, self));
+                pool
+            }
+            _ => WorkerPool::new((0..num_threads).map(|_| self.clone()).collect(), pin),
+        };
+        let results = pool.run(f);
+        self.pool = Some(pool);
+        results
     }
 }
 

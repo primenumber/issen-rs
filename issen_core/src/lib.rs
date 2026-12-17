@@ -8,6 +8,7 @@ pub mod hand;
 pub mod last_cache;
 pub mod midgame;
 pub mod pattern_eval;
+mod pool;
 pub mod search;
 pub mod setup;
 pub mod table;

@@ -20,6 +20,9 @@ num_cpus = "1"
 crossbeam-utils = "0.8"
 toml = "1.2.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rand = "0.10"
 rayon = "1"
