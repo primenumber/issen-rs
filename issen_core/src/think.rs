@@ -47,6 +47,21 @@ pub struct MidgameParams {
     pub naive_ordering: bool,
     /// 0 でなければ、この順番以降の手は 1 手余計に浅く読む（late move reduction）
     pub lmr_move_count: usize,
+    /// 0 より大きければ、lmr_move_count の代わりに Stockfish 型の
+    /// ln(深さ) × ln(手の順番) / lmr_log_divisor 手だけ余計に浅く読む
+    pub lmr_log_divisor: f32,
+    /// PV ノード（窓が null window でない局面）では、浅く読む量を 1 手減らす
+    pub lmr_pv_less: bool,
+    /// βカットが起きると見込まれる局面（cut node）では、2 番目以降の手を 1 手余計に浅く読む
+    pub cut_node_reduction: bool,
+    /// ProbCut で枝刈りした結果を置換表に書く
+    pub probcut_store_tt: bool,
+    /// 0 でなければ、この深さ（手数）以上の局面で ETC（Enhanced Transposition Cutoff）を行う。
+    /// 子局面を探索する前に、子局面の置換表だけでβカットできないかを調べる
+    pub etc_min_depth: i32,
+    /// 0 でなければ、この深さ（手数）以上で置換表に最善手が無い局面は 1 手浅く読む
+    /// （internal iterative reduction）
+    pub iir_min_depth: i32,
 }
 
 impl Default for MidgameParams {
@@ -61,6 +76,12 @@ impl Default for MidgameParams {
             use_partial_iteration: true,
             naive_ordering: true,
             lmr_move_count: 3,
+            lmr_log_divisor: 0.0,
+            lmr_pv_less: false,
+            cut_node_reduction: false,
+            probcut_store_tt: false,
+            etc_min_depth: 0,
+            iir_min_depth: 0,
         }
     }
 }
@@ -74,6 +95,12 @@ impl MidgameParams {
             use_partial_iteration: false,
             naive_ordering: false,
             lmr_move_count: 0,
+            lmr_log_divisor: 0.0,
+            lmr_pv_less: false,
+            cut_node_reduction: false,
+            probcut_store_tt: false,
+            etc_min_depth: 0,
+            iir_min_depth: 0,
             ..Self::default()
         }
     }
@@ -269,15 +296,27 @@ impl<Eval: Evaluator> Searcher<Eval> {
         passed: bool,
         old_best: Option<Hand>,
         depth: i32,
+        cut_node: bool,
     ) -> Option<(i16, Hand)> {
         const MAX_NEXT_COUNT: usize = 32;
         let use_eval_depth = 4;
+        let pv_node = beta as i32 - alpha as i32 > 1;
         // 子局面とその着手可能位置
         let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
         let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
         for (next, pos) in board.next_iter() {
             children.push((next, next.mobility_bits()));
             hands.push(pos);
+        }
+        // ETC: 子局面の置換表の上界だけでβカットできるなら、子局面を探索しない
+        if self.params.etc_min_depth > 0 && depth >= self.params.etc_min_depth * DEPTH_SCALE {
+            for (&(next, _), &pos) in children.iter().zip(hands.iter()) {
+                if let Some(entry) = self.cache.get(next) {
+                    if entry.depth >= depth - DEPTH_SCALE && -entry.upper >= beta {
+                        return Some((-entry.upper, pos));
+                    }
+                }
+            }
         }
         let mut eval_scores = [0i16; MAX_NEXT_COUNT];
         if depth >= use_eval_depth * DEPTH_SCALE {
@@ -304,8 +343,16 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let mut best = None;
         for (i, &(next, pos, _, eval_score)) in v.iter().enumerate() {
             if i == 0 {
+                // PV ノードの最初の手は PV ノード、cut node の最初の手は all node（その逆も）
                 res = -self
-                    .think(next, -beta, -alpha, false, depth - DEPTH_SCALE)?
+                    .think_node(
+                        next,
+                        -beta,
+                        -alpha,
+                        false,
+                        depth - DEPTH_SCALE,
+                        !pv_node && !cut_node,
+                    )?
                     .0;
                 best = Some(pos);
             } else {
@@ -319,13 +366,26 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     DEPTH_SCALE
                 };
                 // 後ろの手ほど良い手である見込みが小さいので、さらに浅く読む
-                let reduce = if self.params.lmr_move_count > 0 && i >= self.params.lmr_move_count {
-                    reduce + DEPTH_SCALE
-                } else {
-                    reduce
-                };
+                let mut reduce = reduce;
+                if self.params.lmr_log_divisor > 0.0 {
+                    let extra =
+                        ((depth / DEPTH_SCALE) as f32).ln() * ((i + 1) as f32).ln() / self.params.lmr_log_divisor;
+                    reduce += extra as i32 * DEPTH_SCALE;
+                } else if self.params.lmr_move_count > 0 && i >= self.params.lmr_move_count {
+                    reduce += DEPTH_SCALE;
+                }
+                if self.params.cut_node_reduction && cut_node {
+                    reduce += DEPTH_SCALE;
+                }
+                if self.params.lmr_pv_less && pv_node {
+                    reduce = max(DEPTH_SCALE, reduce - DEPTH_SCALE);
+                }
                 let next_depth = max(2 * DEPTH_SCALE, depth - reduce);
-                let tmp = -self.think(next, -alpha - 1, -alpha, false, next_depth)?.0;
+                // null window で探索する子局面は、PV ノードからなら cut node、そうでなければ親と逆
+                let child_cut = pv_node || !cut_node;
+                let tmp = -self
+                    .think_node(next, -alpha - 1, -alpha, false, next_depth, child_cut)?
+                    .0;
                 if tmp > res {
                     res = tmp;
                     best = Some(pos);
@@ -337,7 +397,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     alpha = res;
                     res = res.max(
                         -self
-                            .think(next, -beta, -alpha, false, depth - DEPTH_SCALE)?
+                            .think_node(next, -beta, -alpha, false, depth - DEPTH_SCALE, false)?
                             .0,
                     );
                 }
@@ -366,7 +426,15 @@ impl<Eval: Evaluator> Searcher<Eval> {
     }
 
     // ProbCut: 浅い探索の値から、この局面の値が窓の外になると予想できるなら、その境界値を返す
-    fn probcut(&mut self, board: Board, alpha: i16, beta: i16, passed: bool, depth: i32) -> Option<Option<i16>> {
+    fn probcut(
+        &mut self,
+        board: Board,
+        alpha: i16,
+        beta: i16,
+        passed: bool,
+        depth: i32,
+        cut_node: bool,
+    ) -> Option<Option<i16>> {
         let depth_plies = depth / DEPTH_SCALE;
         let shallow = probcut_shallow_depth(depth_plies);
         let scale = self.evaluator.score_scale() as f32;
@@ -382,8 +450,15 @@ impl<Eval: Evaluator> Searcher<Eval> {
             let v = if shallow <= 0 {
                 static_eval
             } else {
-                self.think(board, bound - 1, bound, passed, shallow * DEPTH_SCALE)?
-                    .0
+                self.think_node(
+                    board,
+                    bound - 1,
+                    bound,
+                    passed,
+                    shallow * DEPTH_SCALE,
+                    cut_node,
+                )?
+                .0
             };
             if v >= bound {
                 return Some(Some(beta));
@@ -396,8 +471,15 @@ impl<Eval: Evaluator> Searcher<Eval> {
             let v = if shallow <= 0 {
                 static_eval
             } else {
-                self.think(board, bound, bound + 1, passed, shallow * DEPTH_SCALE)?
-                    .0
+                self.think_node(
+                    board,
+                    bound,
+                    bound + 1,
+                    passed,
+                    shallow * DEPTH_SCALE,
+                    cut_node,
+                )?
+                .0
             };
             if v <= bound {
                 return Some(Some(alpha));
@@ -414,6 +496,19 @@ impl<Eval: Evaluator> Searcher<Eval> {
         passed: bool,
         depth: i32,
     ) -> Option<(i16, Option<Hand>)> {
+        self.think_node(board, alpha, beta, passed, depth, false)
+    }
+
+    // cut_node: βカットが起きると見込まれる局面か（Stockfish の cutNode）
+    fn think_node(
+        &mut self,
+        board: Board,
+        alpha: i16,
+        beta: i16,
+        passed: bool,
+        depth: i32,
+        cut_node: bool,
+    ) -> Option<(i16, Option<Hand>)> {
         self.node_count += 1;
         if depth <= 0 {
             let res = self.evaluator.eval(board);
@@ -423,7 +518,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let try_probcut = self.params.probcut && null_window && depth >= self.params.probcut_min_depth * DEPTH_SCALE;
         if depth <= 3 * DEPTH_SCALE {
             if try_probcut {
-                if let Some(v) = self.probcut(board, alpha, beta, passed, depth)? {
+                if let Some(v) = self.probcut(board, alpha, beta, passed, depth, cut_node)? {
                     return Some((v, None));
                 }
             }
@@ -466,11 +561,37 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 };
             }
             if try_probcut {
-                if let Some(v) = self.probcut(board, new_alpha, new_beta, passed, depth)? {
+                if let Some(v) = self.probcut(board, new_alpha, new_beta, passed, depth, cut_node)? {
+                    if self.params.probcut_store_tt {
+                        let (lower, upper) = if v >= new_beta {
+                            (v, self.evaluator.score_max())
+                        } else {
+                            (self.evaluator.score_min(), v)
+                        };
+                        self.cache.update(EvalCache {
+                            board,
+                            lower,
+                            upper,
+                            generation: self.cache_generation,
+                            depth,
+                            best: old_best.into(),
+                        });
+                    }
                     return Some((v, old_best));
                 }
             }
-            let (res, best) = self.think_impl(board, new_alpha, new_beta, passed, old_best, depth)?;
+            // IIR: 置換表に最善手が無い深い局面は、手の順序が悪いので浅く読む
+            let depth = if self.params.iir_min_depth > 0
+                && old_best.is_none()
+                && depth >= self.params.iir_min_depth * DEPTH_SCALE
+            {
+                depth - DEPTH_SCALE
+            } else {
+                depth
+            };
+            let (res, best) = self.think_impl(
+                board, new_alpha, new_beta, passed, old_best, depth, cut_node,
+            )?;
             if depth >= min_cache_depth {
                 let range = if res <= new_alpha {
                     (self.evaluator.score_min(), res)
