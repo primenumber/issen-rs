@@ -1,8 +1,10 @@
+use crate::bits::*;
 use crate::board::*;
 use crate::eval::*;
 use crate::hand::*;
 use crate::table::*;
 use arrayvec::ArrayVec;
+use serde::{Deserialize, Serialize};
 use std::cmp::max;
 use std::sync::Arc;
 use std::thread;
@@ -20,12 +22,111 @@ impl Timer {
     }
 }
 
+/// 中盤探索（評価値探索）のパラメータ。
+/// Stockfish などのチェスエンジンで使われている手法のうち、オセロに使えるものを入れている。
+/// 各手法はフィールドで切り替えられる。`legacy()` はすべて切った、以前の探索と同じ動作になる。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MidgameParams {
+    /// ProbCut（Multi-ProbCut）: 浅い探索の結果から、深い探索の結果が窓の外になることを
+    /// 統計的に予想して枝刈りする。null window の局面でだけ行う
+    pub probcut: bool,
+    /// ProbCut を試す最小の深さ（手数）
+    pub probcut_min_depth: i32,
+    /// ProbCut の閾値。浅い探索の値が窓から（この値 × 標準偏差）以上離れていたら枝刈りする
+    pub probcut_t: f32,
+    /// ProbCut の標準偏差を、この値（石数）だけ底上げする
+    pub probcut_sigma_offset: f32,
+    /// ルートで aspiration window を使う
+    pub aspiration: bool,
+    /// aspiration window の初期の幅（石数）
+    pub aspiration_delta: i16,
+    /// 反復深化で時間切れになった反復でも、最善手より良いと分かった手があれば使う
+    pub use_partial_iteration: bool,
+    /// 深さ 2〜3 の局面でも、相手の着手可能位置の少ない順に手を並べる
+    pub naive_ordering: bool,
+    /// 0 でなければ、この順番以降の手は 1 手余計に浅く読む（late move reduction）
+    pub lmr_move_count: usize,
+}
+
+impl Default for MidgameParams {
+    fn default() -> Self {
+        MidgameParams {
+            probcut: true,
+            probcut_min_depth: 2,
+            probcut_t: 1.0,
+            probcut_sigma_offset: 0.0,
+            aspiration: true,
+            aspiration_delta: 3,
+            use_partial_iteration: true,
+            naive_ordering: true,
+            lmr_move_count: 3,
+        }
+    }
+}
+
+impl MidgameParams {
+    /// 新しい手法をすべて切った、以前の探索と同じ動作のパラメータ
+    pub fn legacy() -> Self {
+        MidgameParams {
+            probcut: false,
+            aspiration: false,
+            use_partial_iteration: false,
+            naive_ordering: false,
+            lmr_move_count: 0,
+            ..Self::default()
+        }
+    }
+
+    /// `legacy` または TOML の文字列（`probcut = false, aspiration_delta = 4` のように `,` 区切りでもよい）から読む。
+    /// 書かれていない項目はデフォルトの値になる
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let text = text.trim();
+        if text == "legacy" {
+            return Ok(Self::legacy());
+        }
+        if text.is_empty() || text == "default" {
+            return Ok(Self::default());
+        }
+        let text = text.replace(',', "\n");
+        Ok(toml::from_str(&text)?)
+    }
+}
+
+/// ProbCut で使う浅い探索の深さ（手数）。深さとの差は偶数にして、手番による評価値の偏りを打ち消す
+pub fn probcut_shallow_depth(depth: i32) -> i32 {
+    let shallow = 2 * (depth / 4) + (depth & 1);
+    if shallow == 0 {
+        depth - 2
+    } else {
+        shallow
+    }
+}
+
+/// 深さ `probcut_shallow_depth(depth)` と深さ `depth` の探索結果の差の標準偏差（石数）。
+/// `midgame-stats` サブコマンドで測った値（空きマス 24〜50 の局面 3000 個）。
+/// 空きマスが少ないほど大きくなるので、空きマス数で補正する
+pub fn probcut_sigma(depth: i32, empties: i8) -> f32 {
+    const SIGMA: [f32; 15] = [
+        0.0, 0.0, 3.30, 2.80, 2.42, 2.25, 3.29, 2.85, 2.64, 2.39, 3.03, 2.77, 2.65, 2.43, 2.90,
+    ];
+    // これより深いところは、浅い探索の深さとの関係が同じ（depth % 4 が同じ）値を使う
+    let index = if depth < SIGMA.len() as i32 {
+        depth.max(0)
+    } else {
+        11 + (depth - 11) % 4
+    };
+    let factor = (1.2 - 0.024 * (empties as f32 - 28.0)).clamp(0.6, 1.5);
+    SIGMA[index as usize] * factor
+}
+
 pub struct Searcher<Eval: Evaluator> {
     pub evaluator: Arc<Eval>,
     pub cache: Arc<EvalCacheTable>,
     pub timer: Option<Timer>,
     pub node_count: usize,
     pub cache_generation: u32,
+    pub params: MidgameParams,
 }
 
 impl<Eval: Evaluator> Clone for Searcher<Eval> {
@@ -36,6 +137,7 @@ impl<Eval: Evaluator> Clone for Searcher<Eval> {
             timer: self.timer.clone(),
             node_count: self.node_count.clone(),
             cache_generation: self.cache_generation.clone(),
+            params: self.params.clone(),
         }
     }
 }
@@ -58,7 +160,18 @@ impl<Eval: Evaluator> Searcher<Eval> {
         }
         let mut res = self.evaluator.score_min() - 1;
         let mut best = None;
-        for (i, (next, pos)) in board.next_iter().enumerate() {
+        let mut moves = ArrayVec::<(Board, Hand, i8), 32>::new();
+        for (next, pos) in board.next_iter() {
+            moves.push((next, pos, 0));
+        }
+        if self.params.naive_ordering && depth >= 2 * DEPTH_SCALE {
+            // 相手の着手可能位置が少ない手から探索する
+            for m in moves.iter_mut() {
+                m.2 = weighted_mobility_from_bits(m.0.mobility_bits());
+            }
+            moves.sort_by_key(|m| m.2);
+        }
+        for (i, &(next, pos, _)) in moves.iter().enumerate() {
             if i == 0 {
                 res = res.max(
                     -self
@@ -205,6 +318,12 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 } else {
                     DEPTH_SCALE
                 };
+                // 後ろの手ほど良い手である見込みが小さいので、さらに浅く読む
+                let reduce = if self.params.lmr_move_count > 0 && i >= self.params.lmr_move_count {
+                    reduce + DEPTH_SCALE
+                } else {
+                    reduce
+                };
                 let next_depth = max(2 * DEPTH_SCALE, depth - reduce);
                 let tmp = -self.think(next, -alpha - 1, -alpha, false, next_depth)?.0;
                 if tmp > res {
@@ -246,6 +365,47 @@ impl<Eval: Evaluator> Searcher<Eval> {
         Some((res, best.unwrap()))
     }
 
+    // ProbCut: 浅い探索の値から、この局面の値が窓の外になると予想できるなら、その境界値を返す
+    fn probcut(&mut self, board: Board, alpha: i16, beta: i16, passed: bool, depth: i32) -> Option<Option<i16>> {
+        let depth_plies = depth / DEPTH_SCALE;
+        let shallow = probcut_shallow_depth(depth_plies);
+        let scale = self.evaluator.score_scale() as f32;
+        let sigma = (probcut_sigma(depth_plies, popcnt(board.empty())) + self.params.probcut_sigma_offset) * scale;
+        let margin = ((self.params.probcut_t * sigma) as i16).max(1);
+        let static_eval = self.evaluator.eval(board);
+        // 評価値が窓のどちら側にあるかで、試す向きを決める
+        if static_eval >= beta {
+            let bound = beta.saturating_add(margin);
+            if bound >= self.evaluator.score_max() {
+                return Some(None);
+            }
+            let v = if shallow <= 0 {
+                static_eval
+            } else {
+                self.think(board, bound - 1, bound, passed, shallow * DEPTH_SCALE)?
+                    .0
+            };
+            if v >= bound {
+                return Some(Some(beta));
+            }
+        } else if static_eval <= alpha {
+            let bound = alpha.saturating_sub(margin);
+            if bound <= self.evaluator.score_min() {
+                return Some(None);
+            }
+            let v = if shallow <= 0 {
+                static_eval
+            } else {
+                self.think(board, bound, bound + 1, passed, shallow * DEPTH_SCALE)?
+                    .0
+            };
+            if v <= bound {
+                return Some(Some(alpha));
+            }
+        }
+        Some(None)
+    }
+
     pub fn think(
         &mut self,
         board: Board,
@@ -257,8 +417,16 @@ impl<Eval: Evaluator> Searcher<Eval> {
         self.node_count += 1;
         if depth <= 0 {
             let res = self.evaluator.eval(board);
-            Some((res, None))
-        } else if depth <= 3 * DEPTH_SCALE {
+            return Some((res, None));
+        }
+        let null_window = beta as i32 - alpha as i32 <= 1;
+        let try_probcut = self.params.probcut && null_window && depth >= self.params.probcut_min_depth * DEPTH_SCALE;
+        if depth <= 3 * DEPTH_SCALE {
+            if try_probcut {
+                if let Some(v) = self.probcut(board, alpha, beta, passed, depth)? {
+                    return Some((v, None));
+                }
+            }
             let (res, best) = self.think_naive(board, alpha, beta, passed, depth)?;
             Some((res, Some(best)))
         } else {
@@ -296,6 +464,11 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 } else {
                     Some((lower, old_best))
                 };
+            }
+            if try_probcut {
+                if let Some(v) = self.probcut(board, new_alpha, new_beta, passed, depth)? {
+                    return Some((v, old_best));
+                }
             }
             let (res, best) = self.think_impl(board, new_alpha, new_beta, passed, old_best, depth)?;
             if depth >= min_cache_depth {
@@ -355,7 +528,177 @@ impl<Eval: Evaluator> Searcher<Eval> {
         }
     }
 
+    // ルート局面の探索。root_moves の手を順に PVS で探索し、最善手を先頭に移す。
+    // 時間切れのときは、探索を終えた範囲で先頭の手より良いと分かった手があれば、それを Aborted に入れて返す
+    fn search_root(&mut self, root_moves: &mut [RootMove], alpha: i16, beta: i16, depth: i32) -> RootSearchResult {
+        let mut current_alpha = alpha;
+        let mut best_score = self.evaluator.score_min() - 1;
+        let mut best_index = 0;
+        // 先頭の手の値が窓の中（fail low していない）と分かっているか
+        let mut first_ok = false;
+        for i in 0..root_moves.len() {
+            let next = root_moves[i].board;
+            let score = if i == 0 {
+                match self.think(next, -beta, -current_alpha, false, depth - DEPTH_SCALE) {
+                    Some((v, _)) => -v,
+                    None => return RootSearchResult::Aborted(None),
+                }
+            } else {
+                let partial = |root_moves: &[RootMove], best_index: usize| {
+                    if first_ok && best_index != 0 {
+                        Some((best_score, root_moves[best_index].hand))
+                    } else {
+                        None
+                    }
+                };
+                let v = match self.think(
+                    next,
+                    -current_alpha - 1,
+                    -current_alpha,
+                    false,
+                    depth - DEPTH_SCALE,
+                ) {
+                    Some((v, _)) => -v,
+                    None => return RootSearchResult::Aborted(partial(root_moves, best_index)),
+                };
+                if v > current_alpha && v < beta {
+                    match self.think(next, -beta, -v, false, depth - DEPTH_SCALE) {
+                        Some((v, _)) => -v,
+                        None => {
+                            // null window の探索で、今の最善手より良いことは分かっている
+                            if first_ok {
+                                return RootSearchResult::Aborted(Some((v, root_moves[i].hand)));
+                            }
+                            return RootSearchResult::Aborted(None);
+                        }
+                    }
+                } else {
+                    v
+                }
+            };
+            root_moves[i].score = score;
+            if i == 0 {
+                first_ok = score > alpha;
+            }
+            if score > best_score {
+                best_score = score;
+                best_index = i;
+            }
+            if score > current_alpha {
+                current_alpha = score;
+            }
+            if score >= beta {
+                break;
+            }
+        }
+        // 最善手を先頭に、残りは前の値の順に並べる
+        root_moves[..=best_index].rotate_right(1);
+        root_moves[1..].sort_by(|a, b| b.score.cmp(&a.score));
+        RootSearchResult::Complete(best_score, root_moves[0].hand)
+    }
+
     pub fn iterative_think(
+        &mut self,
+        board: Board,
+        alpha: i16,
+        beta: i16,
+        passed: bool,
+        min_depth: i32,
+        thread_id: usize,
+    ) -> (i16, Hand, i8) {
+        if !self.params.aspiration && !self.params.use_partial_iteration {
+            return self.iterative_think_legacy(board, alpha, beta, passed, min_depth, thread_id);
+        }
+        let mut root_moves: Vec<RootMove> = board
+            .next_iter()
+            .map(|(next, hand)| RootMove {
+                hand,
+                board: next,
+                score: -self.evaluator.eval(next),
+            })
+            .collect();
+        if root_moves.is_empty() {
+            // パスの局面は以前と同じ探索で扱う
+            return self.iterative_think_legacy(board, alpha, beta, passed, min_depth, thread_id);
+        }
+        root_moves.sort_by(|a, b| b.score.cmp(&a.score));
+
+        let max_depth = 60;
+        let mut current_depth = min_depth;
+        // 最初の深さは時間切れにならない（時間を見るのは深さ 9 以上）
+        let (mut score, mut hand) = match self.search_root(&mut root_moves, alpha, beta, min_depth * DEPTH_SCALE) {
+            RootSearchResult::Complete(score, hand) => (score, hand),
+            RootSearchResult::Aborted(_) => panic!("the first iteration must not be aborted"),
+        };
+        // 深さごとの結果。aspiration window の中心には、手番による偏りが同じ 2 手前の値を使う
+        let mut scores_by_depth = vec![None; max_depth as usize + 1];
+        scores_by_depth[min_depth as usize] = Some(score);
+
+        if !self.timer.as_ref().is_none_or(|t| t.is_ok()) {
+            return (score, hand, current_depth as i8);
+        }
+
+        let skip_size = [1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+        let skip_phase = [0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7];
+        let scale = self.evaluator.score_scale();
+
+        for depth in (min_depth + 1)..=max_depth {
+            if thread_id > 0 {
+                let idx = (thread_id - 1) % 20;
+                if ((depth + skip_phase[idx]) / skip_size[idx]) % 2 == 1 {
+                    continue;
+                }
+            }
+            let center = scores_by_depth[depth as usize - 2].unwrap_or(score);
+            let mut delta = self.params.aspiration_delta.max(1) * scale;
+            let (mut a, mut b) = if self.params.aspiration && depth >= 6 {
+                (
+                    center.saturating_sub(delta).max(alpha),
+                    center.saturating_add(delta).min(beta),
+                )
+            } else {
+                (alpha, beta)
+            };
+            loop {
+                match self.search_root(&mut root_moves, a, b, depth * DEPTH_SCALE) {
+                    RootSearchResult::Complete(s, h) => {
+                        if s <= a && a > alpha {
+                            // fail low: 下に広げる。上端は今の値の少し上まで縮める
+                            b = (a + b) / 2;
+                            a = s.saturating_sub(delta).max(alpha);
+                            delta = delta.saturating_add(delta / 2 + scale);
+                        } else if s >= b && b < beta {
+                            // fail high: 上に広げる
+                            b = s.saturating_add(delta).min(beta);
+                            delta = delta.saturating_add(delta / 2 + scale);
+                            // fail high した手は先頭に来ている
+                            if self.params.use_partial_iteration {
+                                hand = h;
+                            }
+                        } else {
+                            score = s;
+                            hand = h;
+                            current_depth = depth;
+                            scores_by_depth[depth as usize] = Some(s);
+                            break;
+                        }
+                    }
+                    RootSearchResult::Aborted(partial) => {
+                        if self.params.use_partial_iteration {
+                            if let Some((s, h)) = partial {
+                                score = s;
+                                hand = h;
+                            }
+                        }
+                        return (score, hand, current_depth as i8);
+                    }
+                }
+            }
+        }
+        (score, hand, current_depth as i8)
+    }
+
+    fn iterative_think_legacy(
         &mut self,
         board: Board,
         alpha: i16,
@@ -371,7 +714,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
             .think_with_move(board, alpha, beta, passed, min_depth)
             .unwrap();
 
-        if !self.timer.as_ref().unwrap().is_ok() {
+        if !self.timer.as_ref().is_none_or(|t| t.is_ok()) {
             return (score, hand, current_depth as i8);
         }
 
@@ -395,6 +738,20 @@ impl<Eval: Evaluator> Searcher<Eval> {
         }
         (score, hand, current_depth as i8)
     }
+}
+
+#[derive(Clone, Copy)]
+struct RootMove {
+    hand: Hand,
+    board: Board,
+    score: i16,
+}
+
+enum RootSearchResult {
+    // 探索を終えたときの値と最善手
+    Complete(i16, Hand),
+    // 時間切れ。途中までの探索で今の最善手より良いと分かった手があれば、その値と手
+    Aborted(Option<(i16, Hand)>),
 }
 
 pub fn think_parallel<Eval: Evaluator>(
@@ -433,4 +790,46 @@ pub fn think_parallel<Eval: Evaluator>(
             result_node_count,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_disables_all_techniques() {
+        let p = MidgameParams::legacy();
+        assert!(!p.probcut);
+        assert!(!p.aspiration);
+        assert!(!p.use_partial_iteration);
+        assert!(!p.naive_ordering);
+        assert_eq!(p.lmr_move_count, 0);
+    }
+
+    #[test]
+    fn test_parse_params() {
+        assert_eq!(
+            MidgameParams::parse("legacy").unwrap(),
+            MidgameParams::legacy()
+        );
+        assert_eq!(
+            MidgameParams::parse("default").unwrap(),
+            MidgameParams::default()
+        );
+        let p = MidgameParams::parse("probcut = false, aspiration_delta = 5").unwrap();
+        assert!(!p.probcut);
+        assert_eq!(p.aspiration_delta, 5);
+        assert!(MidgameParams::parse("unknown_field = 1").is_err());
+    }
+
+    #[test]
+    fn test_probcut_shallow_depth() {
+        for depth in 2..=60 {
+            let shallow = probcut_shallow_depth(depth);
+            assert!(shallow >= 0 && shallow < depth);
+            // 手番による評価値の偏りを打ち消すため、深さの差は偶数
+            assert_eq!((depth - shallow) % 2, 0);
+            assert!(probcut_sigma(depth, 30) > 0.0);
+        }
+    }
 }

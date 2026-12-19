@@ -56,6 +56,7 @@ pub fn play(matches: &ArgMatches) -> Board {
                     timer: Some(timer),
                     node_count: 0,
                     cache_generation: solve_obj.cache_generation,
+                    params: MidgameParams::default(),
                 };
                 let (score, best, depth) = searcher.iterative_think(
                     board.board,
@@ -114,6 +115,7 @@ pub fn self_play(matches: &ArgMatches) -> Board {
                 timer: Some(timer),
                 node_count: 0,
                 cache_generation: solve_obj.cache_generation,
+                params: MidgameParams::default(),
             };
             let (score, best, depth, node_count) = think_parallel(
                 &searcher,
@@ -185,6 +187,7 @@ fn self_play_worker<Eval: Evaluator>(
                 timer: Some(timer),
                 node_count: 0,
                 cache_generation: solve_obj.cache_generation,
+                params: MidgameParams::default(),
             };
             let (_score, best, _depth) = searcher.iterative_think(
                 board.board,
@@ -367,6 +370,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
                 timer: Some(timer),
                 node_count: 0,
                 cache_generation: solve_obj.cache_generation,
+                params: MidgameParams::default(),
             };
             let (score, best, depth, node_count) = think_parallel(
                 &searcher,

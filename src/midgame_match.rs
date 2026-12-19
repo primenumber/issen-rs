@@ -1,0 +1,386 @@
+// 中盤探索の調整用のツール
+// - midgame-stats: ProbCut の標準偏差を測る（浅い探索と深い探索の値の差の統計）
+// - midgame-match: 2 つの MidgameParams を対局させて強さを比べる
+use clap::ArgMatches;
+use issen_core::bits::*;
+use issen_core::board::*;
+use issen_core::eval::*;
+use issen_core::pattern_eval::*;
+use issen_core::search::*;
+use issen_core::table::*;
+use issen_core::think::*;
+use rand::prelude::*;
+use rayon::prelude::*;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+fn new_searcher(evaluator: &Arc<PatternLinearEvaluator>, params: MidgameParams) -> Searcher<PatternLinearEvaluator> {
+    Searcher {
+        evaluator: evaluator.clone(),
+        cache: Arc::new(EvalCacheTable::new(256, 1024)),
+        timer: None,
+        node_count: 0,
+        cache_generation: 0,
+        params,
+    }
+}
+
+fn random_move<R: Rng>(board: Board, rng: &mut R) -> Option<Board> {
+    let moves: Vec<_> = board.next_iter().map(|(next, _)| next).collect();
+    if moves.is_empty() {
+        board.pass()
+    } else {
+        Some(moves[rng.random_range(0..moves.len())])
+    }
+}
+
+// 浅い探索と乱択で進めた中盤の局面を作る
+fn gen_midgame_position<R: Rng>(
+    evaluator: &Arc<PatternLinearEvaluator>,
+    rng: &mut R,
+    min_empties: i8,
+    max_empties: i8,
+) -> Option<Board> {
+    let mut searcher = new_searcher(evaluator, MidgameParams::legacy());
+    let target = rng.random_range(min_empties..=max_empties);
+    let random_plies = rng.random_range(4..=10);
+    let mut board = Board::initial_state();
+    let mut ply = 0;
+    while popcnt(board.empty()) > target {
+        if board.is_gameover() {
+            return None;
+        }
+        board = if ply < random_plies || rng.random_bool(0.15) {
+            random_move(board, rng)?
+        } else {
+            let (_, hand) = searcher.think_with_move(
+                board,
+                evaluator.score_min(),
+                evaluator.score_max(),
+                false,
+                2 * DEPTH_SCALE,
+            )?;
+            board.play_hand(hand)?
+        };
+        ply += 1;
+    }
+    if board.mobility_bits() == 0 {
+        return None;
+    }
+    Some(board)
+}
+
+pub fn midgame_stats(matches: &ArgMatches) {
+    let count = *matches.get_one::<usize>("count").unwrap();
+    let max_depth = *matches.get_one::<i32>("depth").unwrap();
+    let table = matches.get_one::<String>("table").unwrap();
+    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
+    let scale = evaluator.score_scale() as f64;
+    let done = AtomicUsize::new(0);
+    let results: Vec<(i8, Vec<i16>)> = (0..count)
+        .into_par_iter()
+        .filter_map(|i| {
+            let mut rng = SmallRng::seed_from_u64(i as u64 + 12345);
+            let board = gen_midgame_position(&evaluator, &mut rng, 24, 50)?;
+            let mut searcher = new_searcher(&evaluator, MidgameParams::legacy());
+            let mut values = vec![evaluator.eval(board)];
+            for d in 1..=max_depth {
+                let (v, _) = searcher.think(
+                    board,
+                    evaluator.score_min(),
+                    evaluator.score_max(),
+                    false,
+                    d * DEPTH_SCALE,
+                )?;
+                values.push(v);
+            }
+            let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if c % 100 == 0 {
+                eprintln!("{c}/{count}");
+            }
+            Some((popcnt(board.empty()), values))
+        })
+        .collect();
+    println!("positions: {}", results.len());
+    let buckets: [(i8, i8); 4] = [(24, 50), (24, 32), (33, 41), (42, 50)];
+    println!("depth shallow | sigma(all) mean(all) slope | sigma by empties 24-32 33-41 42-50");
+    for d in 2..=max_depth {
+        let s = probcut_shallow_depth(d);
+        let mut line = format!("{d:5} {s:7} |");
+        for (bi, &(lo, hi)) in buckets.iter().enumerate() {
+            let pairs: Vec<(f64, f64)> = results
+                .iter()
+                .filter(|(e, _)| *e >= lo && *e <= hi)
+                .map(|(_, v)| (v[s as usize] as f64 / scale, v[d as usize] as f64 / scale))
+                .collect();
+            let n = pairs.len() as f64;
+            let mean = pairs.iter().map(|(a, b)| b - a).sum::<f64>() / n;
+            let var = pairs
+                .iter()
+                .map(|(a, b)| (b - a - mean).powi(2))
+                .sum::<f64>()
+                / n;
+            if bi == 0 {
+                let mx = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+                let my = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+                let sxy = pairs.iter().map(|(a, b)| (a - mx) * (b - my)).sum::<f64>();
+                let sxx = pairs.iter().map(|(a, _)| (a - mx).powi(2)).sum::<f64>();
+                line += &format!(" {:9.3} {:9.3} {:5.3} |", var.sqrt(), mean, sxy / sxx);
+            } else {
+                line += &format!(" {:6.3}", var.sqrt());
+            }
+        }
+        println!("{line}");
+    }
+}
+
+struct Player {
+    searcher: Searcher<PatternLinearEvaluator>,
+    depth_sum: usize,
+    node_sum: usize,
+    moves: usize,
+}
+
+struct GameResult {
+    // A から見た石差
+    a_score: i8,
+    a_depth: usize,
+    a_nodes: usize,
+    a_moves: usize,
+    b_depth: usize,
+    b_nodes: usize,
+    b_moves: usize,
+}
+
+fn play_game(
+    evaluator: &Arc<PatternLinearEvaluator>,
+    opening: Board,
+    a_is_first: bool,
+    params_a: &MidgameParams,
+    params_b: &MidgameParams,
+    time_ms: u128,
+    endgame_empties: i8,
+) -> GameResult {
+    let mut players = [
+        Player {
+            searcher: new_searcher(evaluator, params_a.clone()),
+            depth_sum: 0,
+            node_sum: 0,
+            moves: 0,
+        },
+        Player {
+            searcher: new_searcher(evaluator, params_b.clone()),
+            depth_sum: 0,
+            node_sum: 0,
+            moves: 0,
+        },
+    ];
+    let mut board = opening;
+    // 手番のプレイヤー（0: A, 1: B）
+    let mut turn = if a_is_first { 0 } else { 1 };
+    let a_score;
+    loop {
+        if board.is_gameover() {
+            let s = board.score();
+            a_score = if turn == 0 { s } else { -s };
+            break;
+        }
+        if popcnt(board.empty()) <= endgame_empties {
+            // ここから先は両者とも完全読みで打つので、結果は完全読みの値になる
+            let mut solve_obj = SolveObj::new(
+                Arc::new(ResCacheTable::new(64, 4096)),
+                Arc::new(EvalCacheTable::new(64, 4096)),
+                evaluator.clone(),
+                SearchParams::default(),
+                0,
+            );
+            let (s, _, _) = solve(&mut solve_obj, &[], board, (-64, 64), false, 0, Some(1));
+            a_score = if turn == 0 { s } else { -s };
+            break;
+        }
+        if board.mobility_bits() == 0 {
+            board = board.pass_unchecked();
+            turn ^= 1;
+            continue;
+        }
+        let player = &mut players[turn];
+        player.searcher.timer = Some(Timer {
+            period: Instant::now(),
+            time_limit: time_ms,
+        });
+        player.searcher.node_count = 0;
+        player.searcher.cache_generation += 1;
+        let (_, hand, depth) = player.searcher.iterative_think(
+            board,
+            evaluator.score_min(),
+            evaluator.score_max(),
+            false,
+            3,
+            0,
+        );
+        player.depth_sum += depth as usize;
+        player.node_sum += player.searcher.node_count;
+        player.moves += 1;
+        board = board.play_hand(hand).expect("illegal move");
+        turn ^= 1;
+    }
+    GameResult {
+        a_score,
+        a_depth: players[0].depth_sum,
+        a_nodes: players[0].node_sum,
+        a_moves: players[0].moves,
+        b_depth: players[1].depth_sum,
+        b_nodes: players[1].node_sum,
+        b_moves: players[1].moves,
+    }
+}
+
+// 序盤のランダムな局面のうち、評価値が互角に近いもの
+fn gen_openings(evaluator: &Arc<PatternLinearEvaluator>, count: usize, plies: usize, seed: u64) -> Vec<Board> {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut openings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while openings.len() < count {
+        let mut board = Board::initial_state();
+        let mut ok = true;
+        for _ in 0..plies {
+            match random_move(board, &mut rng) {
+                Some(next) => board = next,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || board.is_gameover() || !seen.insert(board.normalize().0) {
+            continue;
+        }
+        let mut searcher = new_searcher(evaluator, MidgameParams::legacy());
+        let (v, _) = searcher
+            .think(
+                board,
+                evaluator.score_min(),
+                evaluator.score_max(),
+                false,
+                8 * DEPTH_SCALE,
+            )
+            .unwrap();
+        if (v as i32).abs() <= 3 * evaluator.score_scale() as i32 {
+            openings.push(board);
+        }
+    }
+    openings
+}
+
+pub fn midgame_match(matches: &ArgMatches) {
+    let params_a = MidgameParams::parse(matches.get_one::<String>("a").unwrap()).unwrap();
+    let params_b = MidgameParams::parse(matches.get_one::<String>("b").unwrap()).unwrap();
+    let games = *matches.get_one::<usize>("games").unwrap();
+    let time_ms = *matches.get_one::<u128>("time").unwrap();
+    let endgame_empties = *matches.get_one::<i8>("endgame").unwrap();
+    let seed = *matches.get_one::<u64>("seed").unwrap();
+    let plies = *matches.get_one::<usize>("plies").unwrap();
+    let table = matches.get_one::<String>("table").unwrap();
+    if let Some(&threads) = matches.get_one::<usize>("threads") {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global()
+            .unwrap();
+    }
+    eprintln!("A: {params_a:?}");
+    eprintln!("B: {params_b:?}");
+    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
+    let openings = gen_openings(&evaluator, games, plies, seed);
+    let done = AtomicUsize::new(0);
+    let start = Instant::now();
+    // 同じ開始局面で先後を入れ替えて 2 局ずつ打つ
+    let results: Vec<(GameResult, GameResult)> = openings
+        .par_iter()
+        .map(|&opening| {
+            let r1 = play_game(
+                &evaluator,
+                opening,
+                true,
+                &params_a,
+                &params_b,
+                time_ms,
+                endgame_empties,
+            );
+            let r2 = play_game(
+                &evaluator,
+                opening,
+                false,
+                &params_a,
+                &params_b,
+                time_ms,
+                endgame_empties,
+            );
+            let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if c % 20 == 0 {
+                eprintln!("{c}/{games} pairs ({:.0}s)", start.elapsed().as_secs_f64());
+            }
+            (r1, r2)
+        })
+        .collect();
+    let all: Vec<&GameResult> = results.iter().flat_map(|(a, b)| [a, b]).collect();
+    let n = all.len() as f64;
+    let wins = all.iter().filter(|r| r.a_score > 0).count();
+    let draws = all.iter().filter(|r| r.a_score == 0).count();
+    let losses = all.iter().filter(|r| r.a_score < 0).count();
+    // 開始局面の組ごとの得点（0〜2）で分散を見積もる
+    let pair_points: Vec<f64> = results
+        .iter()
+        .map(|(x, y)| {
+            [x, y]
+                .iter()
+                .map(|r| match r.a_score.signum() {
+                    1 => 1.0,
+                    0 => 0.5,
+                    _ => 0.0,
+                })
+                .sum::<f64>()
+                / 2.0
+        })
+        .collect();
+    let pn = pair_points.len() as f64;
+    let p = pair_points.iter().sum::<f64>() / pn;
+    let var = pair_points.iter().map(|x| (x - p).powi(2)).sum::<f64>() / (pn - 1.0);
+    let se = (var / pn).sqrt();
+    let elo = |p: f64| -400.0 * (1.0 / p.clamp(1e-6, 1.0 - 1e-6) - 1.0).log10();
+    let disc_mean = all.iter().map(|r| r.a_score as f64).sum::<f64>() / n;
+    let pair_disc: Vec<f64> = results
+        .iter()
+        .map(|(x, y)| (x.a_score as f64 + y.a_score as f64) / 2.0)
+        .collect();
+    let disc_var = pair_disc
+        .iter()
+        .map(|x| (x - disc_mean).powi(2))
+        .sum::<f64>()
+        / (pn - 1.0);
+    let sum = |f: &dyn Fn(&GameResult) -> usize| all.iter().map(|r| f(r)).sum::<usize>() as f64;
+    let a_moves = sum(&|r| r.a_moves);
+    let b_moves = sum(&|r| r.b_moves);
+    println!(
+        "A vs B: {} games, +{} ={} -{}, score {:.1}% ± {:.1}%, Elo {:+.1} (95%: {:+.1} .. {:+.1}), discs {:+.2} ± {:.2}",
+        all.len(),
+        wins,
+        draws,
+        losses,
+        p * 100.0,
+        1.96 * se * 100.0,
+        elo(p),
+        elo(p - 1.96 * se),
+        elo(p + 1.96 * se),
+        disc_mean,
+        1.96 * (disc_var / pn).sqrt(),
+    );
+    println!(
+        "A: avg depth {:.2}, avg nodes/move {:.0}; B: avg depth {:.2}, avg nodes/move {:.0}",
+        sum(&|r| r.a_depth) / a_moves,
+        sum(&|r| r.a_nodes) / a_moves,
+        sum(&|r| r.b_depth) / b_moves,
+        sum(&|r| r.b_nodes) / b_moves,
+    );
+}
