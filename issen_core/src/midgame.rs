@@ -9,6 +9,7 @@ use std::cmp::max;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 // 並列部分で探索中の局面の印。局面のハッシュで引くカウンタの配列で、
 // 値はその位置の局面を探索しているスレッド数。
@@ -240,6 +241,12 @@ fn simplified_abdada_intro<Eval: Evaluator>(
     if ctx.finished.load(Ordering::SeqCst) {
         return None;
     }
+    // 締め切りを過ぎたら打ち切る（逐次探索の部分は打ち切らないので、少し遅れることがある）
+    if let Some(deadline) = ctx.solve_obj.deadline {
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
     match stability_cut(board, (alpha, beta)) {
         CutType::NoCut => (),
         CutType::MoreThanBeta(v) => return Some((v, None)),
@@ -284,6 +291,20 @@ pub fn simplified_abdada<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
+    let (res, stat) = simplified_abdada_checked(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+    let (res, best) = res.unwrap_or((-(BOARD_SIZE as i8), None));
+    (res, best, stat)
+}
+
+/// `simplified_abdada` と同じ探索をする。`solve_obj.deadline` を過ぎて打ち切ったときは None を返す
+pub fn simplified_abdada_checked<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+) -> (Option<(i8, Option<Hand>)>, SolveStat) {
     thread::scope(|s| {
         let mut handles = Vec::new();
         let cs_hash = Arc::new(SearchingTable::new());
@@ -309,16 +330,14 @@ pub fn simplified_abdada<Eval: Evaluator>(
             }));
         }
         let mut stat = SolveStat::zero();
-        let mut res = -(BOARD_SIZE as i8);
-        let mut best = None;
+        let mut res = None;
         for h in handles {
             let (tres, tstat) = h.join().unwrap();
             stat.merge(tstat);
-            if let Some((tscore, tbest)) = tres {
-                res = tscore;
-                best = tbest;
+            if tres.is_some() {
+                res = tres;
             }
         }
-        (res, best, stat)
+        (res, stat)
     })
 }

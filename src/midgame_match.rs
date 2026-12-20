@@ -138,9 +138,17 @@ pub fn midgame_stats(matches: &ArgMatches) {
 
 struct Player {
     searcher: Searcher<PatternLinearEvaluator>,
+    // 勝敗読みに使う完全読みソルバー（置換表を対局の間で使い回す）
+    solve_obj: SolveObj<PatternLinearEvaluator>,
     depth_sum: usize,
     node_sum: usize,
     moves: usize,
+    // 勝敗読みをした手の数と、それで中盤探索と違う手を選んだ数
+    wld_moves: usize,
+    wld_changed: usize,
+    // 読み切れた手の数の合計と、1 手以上読み切れた局面の数
+    wld_solved: usize,
+    wld_any_solved: usize,
 }
 
 struct GameResult {
@@ -152,31 +160,48 @@ struct GameResult {
     b_depth: usize,
     b_nodes: usize,
     b_moves: usize,
+    // A と B の（勝敗読みをした手の数、それで手を変えた数）
+    wld: [(usize, usize, usize, usize); 2],
+}
+
+/// 対局させる側の設定
+#[derive(Clone, Debug)]
+struct PlayerConfig {
+    params: MidgameParams,
+    // 探索スレッド数
+    threads: usize,
+    // 0 でなければ、空きマスがこの数以下の局面で、中盤探索の手を勝敗読みで確かめる
+    wld_empties: i8,
+    // 勝敗読みをするとき、中盤探索に使う時間の割合
+    wld_ratio: f64,
 }
 
 fn play_game(
     evaluator: &Arc<PatternLinearEvaluator>,
     opening: Board,
     a_is_first: bool,
-    params_a: &MidgameParams,
-    params_b: &MidgameParams,
+    configs: &[PlayerConfig; 2],
     time_ms: u128,
     endgame_empties: i8,
 ) -> GameResult {
-    let mut players = [
-        Player {
-            searcher: new_searcher(evaluator, params_a.clone()),
-            depth_sum: 0,
-            node_sum: 0,
-            moves: 0,
-        },
-        Player {
-            searcher: new_searcher(evaluator, params_b.clone()),
-            depth_sum: 0,
-            node_sum: 0,
-            moves: 0,
-        },
-    ];
+    let mut players = configs.clone().map(|config| Player {
+        searcher: new_searcher(evaluator, config.params),
+        solve_obj: SolveObj::new(
+            Arc::new(ResCacheTable::new(256, 4096)),
+            Arc::new(EvalCacheTable::new(64, 4096)),
+            evaluator.clone(),
+            SearchParams::default(),
+            0,
+        ),
+        depth_sum: 0,
+        node_sum: 0,
+        moves: 0,
+        wld_moves: 0,
+        wld_changed: 0,
+        wld_solved: 0,
+        wld_any_solved: 0,
+    });
+    let solve_threads = configs[0].threads.max(configs[1].threads);
     let mut board = opening;
     // 手番のプレイヤー（0: A, 1: B）
     let mut turn = if a_is_first { 0 } else { 1 };
@@ -196,7 +221,15 @@ fn play_game(
                 SearchParams::default(),
                 0,
             );
-            let (s, _, _) = solve(&mut solve_obj, &[], board, (-64, 64), false, 0, Some(1));
+            let (s, _, _) = solve(
+                &mut solve_obj,
+                &[],
+                board,
+                (-64, 64),
+                false,
+                0,
+                Some(solve_threads),
+            );
             a_score = if turn == 0 { s } else { -s };
             break;
         }
@@ -206,22 +239,50 @@ fn play_game(
             continue;
         }
         let player = &mut players[turn];
+        let config = &configs[turn];
+        let start = Instant::now();
+        let use_wld = popcnt(board.empty()) <= config.wld_empties;
         player.searcher.timer = Some(Timer {
-            period: Instant::now(),
-            time_limit: time_ms,
+            period: start,
+            time_limit: if use_wld {
+                (time_ms as f64 * config.wld_ratio) as u128
+            } else {
+                time_ms
+            },
         });
-        player.searcher.node_count = 0;
         player.searcher.cache_generation += 1;
-        let (_, hand, depth) = player.searcher.iterative_think(
+        let (_, hand, depth, node_count) = think_parallel_with_threads(
+            &player.searcher,
             board,
             evaluator.score_min(),
             evaluator.score_max(),
             false,
-            3,
-            0,
+            configs[turn].threads,
         );
+        let hand = if use_wld {
+            player.solve_obj.cache_generation += 1;
+            let deadline = start + std::time::Duration::from_millis(time_ms as u64);
+            let (verified, solved) = verify_move_with_wld(
+                &mut player.solve_obj,
+                board,
+                hand,
+                deadline,
+                Some(config.threads),
+            );
+            player.wld_moves += 1;
+            player.wld_solved += solved;
+            if solved > 0 {
+                player.wld_any_solved += 1;
+            }
+            if verified != hand {
+                player.wld_changed += 1;
+            }
+            verified
+        } else {
+            hand
+        };
         player.depth_sum += depth as usize;
-        player.node_sum += player.searcher.node_count;
+        player.node_sum += node_count;
         player.moves += 1;
         board = board.play_hand(hand).expect("illegal move");
         turn ^= 1;
@@ -234,6 +295,20 @@ fn play_game(
         b_depth: players[1].depth_sum,
         b_nodes: players[1].node_sum,
         b_moves: players[1].moves,
+        wld: [
+            (
+                players[0].wld_moves,
+                players[0].wld_changed,
+                players[0].wld_any_solved,
+                players[0].wld_solved,
+            ),
+            (
+                players[1].wld_moves,
+                players[1].wld_changed,
+                players[1].wld_any_solved,
+                players[1].wld_solved,
+            ),
+        ],
     }
 }
 
@@ -283,14 +358,32 @@ pub fn midgame_match(matches: &ArgMatches) {
     let seed = *matches.get_one::<u64>("seed").unwrap();
     let plies = *matches.get_one::<usize>("plies").unwrap();
     let table = matches.get_one::<String>("table").unwrap();
-    if let Some(&threads) = matches.get_one::<usize>("threads") {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global()
-            .unwrap();
-    }
-    eprintln!("A: {params_a:?}");
-    eprintln!("B: {params_b:?}");
+    let configs = [
+        PlayerConfig {
+            params: params_a,
+            threads: *matches.get_one::<usize>("threads-a").unwrap(),
+            wld_empties: *matches.get_one::<i8>("wld-a").unwrap(),
+            wld_ratio: *matches.get_one::<f64>("wld-ratio").unwrap(),
+        },
+        PlayerConfig {
+            params: params_b,
+            threads: *matches.get_one::<usize>("threads-b").unwrap(),
+            wld_empties: *matches.get_one::<i8>("wld-b").unwrap(),
+            wld_ratio: *matches.get_one::<f64>("wld-ratio").unwrap(),
+        },
+    ];
+    // 並列に打つ対局数。指定が無ければ、探索スレッドの合計が論理 CPU 数になるようにする
+    let parallel_games = match matches.get_one::<usize>("threads") {
+        Some(&threads) => threads,
+        None => (num_cpus() / configs[0].threads.max(configs[1].threads)).max(1),
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(parallel_games)
+        .build_global()
+        .unwrap();
+    eprintln!("A: {:?}", configs[0]);
+    eprintln!("B: {:?}", configs[1]);
+    eprintln!("games in parallel: {parallel_games}");
     let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
     let openings = gen_openings(&evaluator, games, plies, seed);
     let done = AtomicUsize::new(0);
@@ -303,8 +396,7 @@ pub fn midgame_match(matches: &ArgMatches) {
                 &evaluator,
                 opening,
                 true,
-                &params_a,
-                &params_b,
+                &configs,
                 time_ms,
                 endgame_empties,
             );
@@ -312,8 +404,7 @@ pub fn midgame_match(matches: &ArgMatches) {
                 &evaluator,
                 opening,
                 false,
-                &params_a,
-                &params_b,
+                &configs,
                 time_ms,
                 endgame_empties,
             );
@@ -383,4 +474,19 @@ pub fn midgame_match(matches: &ArgMatches) {
         sum(&|r| r.b_depth) / b_moves,
         sum(&|r| r.b_nodes) / b_moves,
     );
+    for (i, name) in ["A", "B"].iter().enumerate() {
+        let moves = sum(&|r| r.wld[i].0);
+        if moves > 0.0 {
+            println!(
+                "{name}: win/loss/draw solve on {moves} moves: at least one move solved in {}, {} moves solved in total, changed {} moves",
+                sum(&|r| r.wld[i].2),
+                sum(&|r| r.wld[i].3),
+                sum(&|r| r.wld[i].1)
+            );
+        }
+    }
+}
+
+fn num_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }

@@ -472,7 +472,42 @@ fn main() {
                     Arg::new("threads")
                         .short('j')
                         .value_parser(value_parser!(usize))
-                        .help("Number of games played in parallel"),
+                        .help("Number of games played in parallel (default: logical CPUs / search threads)"),
+                )
+                .arg(
+                    Arg::new("threads-a")
+                        .long("ta")
+                        .default_value("1")
+                        .value_parser(value_parser!(usize))
+                        .help("Search threads of A"),
+                )
+                .arg(
+                    Arg::new("threads-b")
+                        .long("tb")
+                        .default_value("1")
+                        .value_parser(value_parser!(usize))
+                        .help("Search threads of B"),
+                )
+                .arg(
+                    Arg::new("wld-a")
+                        .long("wld-a")
+                        .default_value("0")
+                        .value_parser(value_parser!(i8))
+                        .help("A verifies the midgame move by a time-limited win/loss/draw solve at this many empties or less"),
+                )
+                .arg(
+                    Arg::new("wld-b")
+                        .long("wld-b")
+                        .default_value("0")
+                        .value_parser(value_parser!(i8))
+                        .help("Same as --wld-a for B"),
+                )
+                .arg(
+                    Arg::new("wld-ratio")
+                        .long("wld-ratio")
+                        .default_value("0.3")
+                        .value_parser(value_parser!(f64))
+                        .help("Ratio of time for the midgame search when the win/loss/draw solve is used"),
                 )
                 .arg(
                     Arg::new("table")

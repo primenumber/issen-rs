@@ -62,6 +62,8 @@ pub struct MidgameParams {
     /// 0 でなければ、この深さ（手数）以上で置換表に最善手が無い局面は 1 手浅く読む
     /// （internal iterative reduction）
     pub iir_min_depth: i32,
+    /// 並列探索で、最も深く読んだスレッドの手ではなく、スレッドの投票で手を選ぶ
+    pub thread_voting: bool,
 }
 
 impl Default for MidgameParams {
@@ -82,6 +84,7 @@ impl Default for MidgameParams {
             probcut_store_tt: false,
             etc_min_depth: 0,
             iir_min_depth: 0,
+            thread_voting: false,
         }
     }
 }
@@ -101,6 +104,7 @@ impl MidgameParams {
             probcut_store_tt: false,
             etc_min_depth: 0,
             iir_min_depth: 0,
+            thread_voting: false,
             ..Self::default()
         }
     }
@@ -882,35 +886,73 @@ pub fn think_parallel<Eval: Evaluator>(
     beta: i16,
     passed: bool,
 ) -> (i16, Hand, i8, usize) {
+    think_parallel_with_threads(searcher, board, alpha, beta, passed, num_cpus::get())
+}
+
+/// `threads` スレッドで探索する（lazy SMP）。返り値は（評価値、最善手、深さ、ノード数）
+pub fn think_parallel_with_threads<Eval: Evaluator>(
+    searcher: &Searcher<Eval>,
+    board: Board,
+    alpha: i16,
+    beta: i16,
+    passed: bool,
+    threads: usize,
+) -> (i16, Hand, i8, usize) {
     thread::scope(|s| {
         let mut handles = Vec::new();
-        for i in 0..num_cpus::get() {
+        for i in 0..threads.max(1) {
             handles.push(s.spawn(move || {
                 let mut ctx = searcher.clone();
                 let (score, hand, depth) = ctx.iterative_think(board, alpha, beta, passed, 3, i);
                 (score, hand, depth, ctx.node_count)
             }));
         }
-        let mut result_depth = 0;
-        let mut result_score = None;
-        let mut result_hand = None;
-        let mut result_node_count = 0;
-        for h in handles {
-            let (tscore, thand, tdepth, node_count) = h.join().unwrap();
-            result_node_count += node_count;
-            if tdepth > result_depth {
-                result_depth = tdepth;
-                result_score = Some(tscore);
-                result_hand = Some(thand);
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let node_count = results.iter().map(|r| r.3).sum();
+        let (score, hand, depth) = if searcher.params.thread_voting {
+            vote_threads(&results, searcher.evaluator.score_scale())
+        } else {
+            // 最も深く読んだスレッドの結果（同じ深さなら番号の小さいスレッド）
+            let mut best = 0;
+            for (i, r) in results.iter().enumerate() {
+                if r.2 > results[best].2 {
+                    best = i;
+                }
             }
-        }
-        (
-            result_score.unwrap(),
-            result_hand.unwrap(),
-            result_depth,
-            result_node_count,
-        )
+            (results[best].0, results[best].1, results[best].2)
+        };
+        (score, hand, depth, node_count)
     })
+}
+
+// Stockfish のスレッドの投票。各スレッドが自分の最善手に（評価値 - 最低の評価値 + 1 石）× 深さ を投票し、
+// 得票の最も多い手を選ぶ。値と深さはその手を選んだスレッドのうち最も深く読んだものを使う
+fn vote_threads(results: &[(i16, Hand, i8, usize)], scale: i16) -> (i16, Hand, i8) {
+    let min_score = results.iter().map(|r| r.0).min().unwrap() as i64;
+    let mut votes: Vec<(Hand, i64)> = Vec::new();
+    for &(score, hand, depth, _) in results {
+        let weight = (score as i64 - min_score + scale as i64) * depth as i64;
+        match votes.iter_mut().find(|v| v.0 == hand) {
+            Some(v) => v.1 += weight,
+            None => votes.push((hand, weight)),
+        }
+    }
+    // 同じ得票なら先に出た手（番号の小さいスレッドの手）
+    let mut best_hand = votes[0].0;
+    let mut best_votes = votes[0].1;
+    for &(hand, v) in &votes[1..] {
+        if v > best_votes {
+            best_hand = hand;
+            best_votes = v;
+        }
+    }
+    let mut best: Option<(i16, Hand, i8)> = None;
+    for &(score, hand, depth, _) in results {
+        if hand == best_hand && best.is_none_or(|b| depth > b.2) {
+            best = Some((score, hand, depth));
+        }
+    }
+    best.unwrap()
 }
 
 #[cfg(test)]
