@@ -2,3 +2,5 @@
 /target
 **/*.rs.bk
 table/*
+/table-220710/
+/table220710.tar.gz

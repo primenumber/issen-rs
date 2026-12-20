@@ -19,6 +19,7 @@ use std::cmp::{max, min};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -164,6 +165,8 @@ pub struct SolveObj<Eval: Evaluator> {
     // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
     // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
     ordering_searcher: Searcher<Eval>,
+    /// 並列探索の部分で、この時刻を過ぎたら探索を打ち切る（`simplified_abdada_checked` が None を返す）
+    pub deadline: Option<Instant>,
     // 並列探索のスレッドと、スレッドごとのコンテキスト（この SolveObj の clone）。
     // 探索のたびに作ると、スレッドごとの置換表の確保と初期化で数十ミリ秒かかるので、使い回す
     pool: Option<WorkerPool<SolveObj<Eval>>>,
@@ -180,6 +183,9 @@ fn make_ordering_searcher<Eval: Evaluator>(
         timer: None,
         node_count: 0,
         cache_generation,
+        // 完全読みの move ordering は、以前と同じ探索（と master の reduce_shallow）で行う
+        params: MidgameParams::legacy(),
+        history: Default::default(),
         reduce_shallow: true,
     }
 }
@@ -203,6 +209,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             abort_probe: None,
             hint_generation: self.hint_generation,
             ordering_searcher: self.ordering_searcher.clone(),
+            deadline: self.deadline,
             pool: None,
         }
     }
@@ -227,6 +234,7 @@ fn sync_worker<Eval: Evaluator>(worker: &mut SolveObj<Eval>, master: &SolveObj<E
     worker.cache_generation = master.cache_generation;
     worker.selective = master.selective;
     worker.hint_generation = master.hint_generation;
+    worker.deadline = master.deadline;
 }
 
 impl<Eval: Evaluator> SolveObj<Eval> {
@@ -255,6 +263,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             abort_probe: None,
             hint_generation: 0,
             ordering_searcher,
+            deadline: None,
             pool: None,
         }
     }
@@ -777,4 +786,50 @@ pub fn solve_with_move<Eval: Evaluator>(
     } else {
         Hand::Pass
     }
+}
+
+/// 中盤探索で選んだ手を、締め切りまでの勝敗読み（勝ち・引き分け・負けだけを読む完全読み）で確かめる。
+/// `best` は中盤探索の最善手。最善手、残りの手を評価値の良い順に、勝敗読みして、勝敗が最も良いと分かった手を返す（同じなら前の手）。
+/// 勝ちと分かった手があればすぐに返す。締め切りを過ぎたら、それまでに分かった最も良い手を返す
+/// （先頭の手が読み切れなかったときは先頭の手）。返り値は選んだ手と、読み切れた手の数
+pub fn verify_move_with_wld<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    best: Hand,
+    deadline: Instant,
+    num_threads: Option<usize>,
+) -> (Hand, usize) {
+    let mut solved = 0;
+    let mut others: Vec<(i16, Hand)> = board
+        .next_iter()
+        .filter(|&(_, hand)| hand != best)
+        .map(|(next, hand)| (solve_obj.evaluator.eval(next), hand))
+        .collect();
+    others.sort_by_key(|&(score, _)| score);
+    let moves = std::iter::once(best).chain(others.into_iter().map(|(_, hand)| hand));
+    let mut best_hand = best;
+    // 最善手の勝敗（1: 勝ち、0: 引き分け、-1: 負け、None: 不明）
+    let mut best_class: Option<i8> = None;
+    solve_obj.deadline = Some(deadline);
+    for hand in moves {
+        let Some(next) = board.play_hand(hand) else {
+            continue;
+        };
+        // 勝ち・引き分け・負けを区別できる窓で、子局面を読む
+        let (res, _) = simplified_abdada_checked(solve_obj, next, (-1, 1), false, 0, num_threads);
+        let Some((child, _)) = res else {
+            break;
+        };
+        solved += 1;
+        let class = (-child).signum();
+        if best_class.is_none_or(|c| class > c) {
+            best_hand = hand;
+            best_class = Some(class);
+        }
+        if best_class == Some(1) {
+            break;
+        }
+    }
+    solve_obj.deadline = None;
+    (best_hand, solved)
 }

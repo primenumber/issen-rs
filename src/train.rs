@@ -376,6 +376,8 @@ pub fn eval_stats(matches: &ArgMatches) -> Option<()> {
                 timer: None,
                 node_count: 0,
                 cache_generation: 0,
+                params: MidgameParams::legacy(),
+                history: Default::default(),
                 reduce_shallow: false,
             };
             for depth in 1..=depth_max {

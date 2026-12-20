@@ -1,6 +1,8 @@
 #![cfg_attr(test, feature(test))]
 mod book;
 mod compression;
+mod midgame_match;
+mod spsa;
 mod play;
 mod record;
 mod remote;
@@ -10,6 +12,8 @@ mod train;
 
 use crate::book::*;
 use crate::compression::*;
+use crate::midgame_match::*;
+use crate::spsa::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::serializer::*;
@@ -435,6 +439,177 @@ fn main() {
                 .about("Compute stats from dataset")
                 .arg(arg_input_file.clone()),
         )
+        .subcommand(
+            Command::new("midgame-stats")
+                .about("Measure the deviation between shallow and deep midgame search values (for ProbCut)")
+                .arg(
+                    Arg::new("count")
+                        .short('n')
+                        .default_value("2000")
+                        .value_parser(value_parser!(usize)),
+                )
+                .arg(
+                    Arg::new("depth")
+                        .short('d')
+                        .default_value("12")
+                        .value_parser(value_parser!(i32)),
+                )
+                .arg(
+                    Arg::new("table")
+                        .long("table")
+                        .default_value("table-220710"),
+                ),
+        )
+        .subcommand(
+            Command::new("midgame-match")
+                .about("Play games between two midgame search settings (MidgameParams)")
+                .arg(Arg::new("a").short('a').default_value("default").help(
+                    "MidgameParams of A: 'default', 'legacy' or TOML like 'probcut = false, aspiration_delta = 4'",
+                ))
+                .arg(
+                    Arg::new("b")
+                        .short('b')
+                        .default_value("legacy")
+                        .help("MidgameParams of B"),
+                )
+                .arg(
+                    Arg::new("games")
+                        .short('n')
+                        .default_value("200")
+                        .value_parser(value_parser!(usize))
+                        .help("Number of openings (each is played twice with colors swapped)"),
+                )
+                .arg(
+                    Arg::new("time")
+                        .short('t')
+                        .default_value("100")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move in milliseconds"),
+                )
+                .arg(
+                    Arg::new("endgame")
+                        .short('e')
+                        .default_value("16")
+                        .value_parser(value_parser!(i8))
+                        .help("Empties at which the game is decided by perfect play"),
+                )
+                .arg(
+                    Arg::new("plies")
+                        .short('p')
+                        .default_value("8")
+                        .value_parser(value_parser!(usize))
+                        .help("Random plies of openings"),
+                )
+                .arg(
+                    Arg::new("seed")
+                        .short('s')
+                        .default_value("1")
+                        .value_parser(value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("threads")
+                        .short('j')
+                        .value_parser(value_parser!(usize))
+                        .help("Number of games played in parallel (default: logical CPUs / search threads)"),
+                )
+                .arg(
+                    Arg::new("threads-a")
+                        .long("ta")
+                        .default_value("1")
+                        .value_parser(value_parser!(usize))
+                        .help("Search threads of A"),
+                )
+                .arg(
+                    Arg::new("threads-b")
+                        .long("tb")
+                        .default_value("1")
+                        .value_parser(value_parser!(usize))
+                        .help("Search threads of B"),
+                )
+                .arg(
+                    Arg::new("time-a")
+                        .long("time-a")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move of A in milliseconds (default: -t)"),
+                )
+                .arg(
+                    Arg::new("time-b")
+                        .long("time-b")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move of B in milliseconds (default: -t)"),
+                )
+                .arg(
+                    Arg::new("wld-a")
+                        .long("wld-a")
+                        .default_value("0")
+                        .value_parser(value_parser!(i8))
+                        .help("A verifies the midgame move by a time-limited win/loss/draw solve at this many empties or less"),
+                )
+                .arg(
+                    Arg::new("wld-b")
+                        .long("wld-b")
+                        .default_value("0")
+                        .value_parser(value_parser!(i8))
+                        .help("Same as --wld-a for B"),
+                )
+                .arg(
+                    Arg::new("wld-ratio")
+                        .long("wld-ratio")
+                        .default_value("0.3")
+                        .value_parser(value_parser!(f64))
+                        .help("Ratio of time for the midgame search when the win/loss/draw solve is used"),
+                )
+                .arg(
+                    Arg::new("table")
+                        .long("table")
+                        .default_value("table-220710"),
+                ),
+        )
+        .subcommand(
+            Command::new("midgame-spsa")
+                .about("Tune MidgameParams by SPSA")
+                .arg(
+                    Arg::new("iterations")
+                        .short('n')
+                        .default_value("8000")
+                        .value_parser(value_parser!(usize))
+                        .help("Number of iterations (each plays a game pair)"),
+                )
+                .arg(
+                    Arg::new("time")
+                        .short('t')
+                        .default_value("40")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move in milliseconds"),
+                )
+                .arg(
+                    Arg::new("r-end")
+                        .long("r-end")
+                        .default_value("0.004")
+                        .value_parser(value_parser!(f64))
+                        .help("Learning rate at the end (a_end = r_end * c_end^2)"),
+                )
+                .arg(
+                    Arg::new("start")
+                        .long("start")
+                        .default_value("default")
+                        .help("Initial MidgameParams ('default' or TOML like midgame-match -a)"),
+                )
+                .arg(
+                    Arg::new("seed")
+                        .short('s')
+                        .default_value("1")
+                        .value_parser(value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("threads")
+                        .short('j')
+                        .value_parser(value_parser!(usize))
+                        .help("Number of games played in parallel (default: logical CPUs)"),
+                )
+                .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
+                .arg(Arg::new("table").long("table").default_value("table-220710")),
+        )
         .subcommand(Command::new("codingame").about("Codingame player"))
         .subcommand(Command::new("worker").about("worker mode"))
         .subcommand(Command::new("query").about("query mode"))
@@ -490,6 +665,15 @@ fn main() {
         }
         Some(("eval-stats", matches)) => {
             eval_stats(matches);
+        }
+        Some(("midgame-stats", matches)) => {
+            midgame_stats(matches);
+        }
+        Some(("midgame-match", matches)) => {
+            midgame_match(matches);
+        }
+        Some(("midgame-spsa", matches)) => {
+            midgame_spsa(matches);
         }
         Some(("codingame", matches)) => {
             codingame(matches).unwrap();
