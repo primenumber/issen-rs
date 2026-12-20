@@ -299,7 +299,6 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         ybwc_cut_wait: 2,
         ybwc_all_wait: 1,
         ybwc_pv_split: true,
-        ybwc_spin_us: 10000,
         reduce: false,
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,

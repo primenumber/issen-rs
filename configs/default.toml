@@ -47,8 +47,6 @@ ybwc_cut_wait = 2
 ybwc_all_wait = 1
 # PV の局面で、前のパスが求めた値（事前パスの中では、無ければ評価値）を見積もりにして、弟の手を長男と並行に探索する
 ybwc_pv_split = true
-# 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
-ybwc_spin_us = 10000
 reduce = false
 parallel_depth_limit = 16
 # 空きマスがこれより少ない局面は逐次探索に移る

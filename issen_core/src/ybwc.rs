@@ -8,12 +8,12 @@ use crate::hand::*;
 use crate::search::*;
 use arrayvec::ArrayVec;
 use crossbeam_utils::CachePadded;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use std::cmp::max;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 // Young Brothers Wait Concept による並列探索。
 // 局面の長男（最初の手）を探索し終えたら、残りの手を分割点（SplitPoint）として公開し、
@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 // カットが見つかったら分割点に印を付け、その下を探索しているスレッドは
 // 並列部分の局面に入るときに祖先の印を見て打ち切る（逐次探索 solve_inner の途中では打ち切らない）。
 //
-// 待つときに眠ると、起きてから CPU を取り戻すまでの遅れが大きい（ほかのプロセスが動いているマシンでは
-// 数ミリ秒）ので、ロックはスピンで取り、仕事を待つときもしばらくスピンしてから眠る。
+// 仕事が無いスレッドは、スピンせずに眠って、分割点の公開などで起こしてもらう。
 
 // 探索木の中での局面の種類の予想（Knuth の分類）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,7 +89,7 @@ struct SplitPoint {
 impl SplitPoint {
     // 次の手を取る。戻り値は手の添字と、その時点の alpha
     fn take_move(&self, shared: &Shared) -> Option<(usize, i8)> {
-        let mut st = lock_spin(&self.state);
+        let mut st = self.state.lock();
         if st.cut || st.remaining == 0 {
             return None;
         }
@@ -144,16 +143,6 @@ impl SplitPoint {
     }
 }
 
-// ロックが空くまでスピンして待つ。ロックを持つ時間はごく短いので、寝て待つより速い
-fn lock_spin<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    loop {
-        if let Some(guard) = mutex.try_lock() {
-            return guard;
-        }
-        std::hint::spin_loop();
-    }
-}
-
 // スレッドごとの、公開している分割点の置き場。分割点は入れ子になるので、スタックとして使う
 struct Slot {
     // splits のうち、配る手が残っている分割点の数。0 なら、手を探すスレッドはロックを取らずに読み飛ばす
@@ -171,7 +160,6 @@ struct Shared {
     // 分割点の公開と、持ち主を起こす出来事のたびに増える。待っているスレッドが見る
     epoch: AtomicUsize,
     threads: Vec<OnceLock<Thread>>,
-    spin: Duration,
     split_all: bool,
     // 閉じている分割点を、開いているものが無いときに手伝う
     help_closed: bool,
@@ -191,7 +179,7 @@ impl Shared {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if self.nparked.load(Ordering::SeqCst) > 0 {
             let parked = {
-                let mut parked = lock_spin(&self.parked);
+                let mut parked = self.parked.lock();
                 self.nparked.store(0, Ordering::SeqCst);
                 std::mem::take(&mut *parked)
             };
@@ -205,9 +193,9 @@ impl Shared {
     fn register(&self, me: usize, sp: &Arc<SplitPoint>) {
         {
             let slot = &self.slots[me];
-            let mut splits = lock_spin(&slot.splits);
+            let mut splits = slot.splits.lock();
             splits.push(sp.clone());
-            let mut st = lock_spin(&sp.state);
+            let mut st = sp.state.lock();
             if !st.cut && st.remaining != 0 {
                 st.counted = true;
                 slot.avail.fetch_add(1, Ordering::Relaxed);
@@ -218,17 +206,18 @@ impl Shared {
 
     fn unregister(&self, me: usize, sp: &Arc<SplitPoint>) {
         let slot = &self.slots[me];
-        let mut splits = lock_spin(&slot.splits);
+        let mut splits = slot.splits.lock();
         let top = splits.pop();
         debug_assert!(top.is_some_and(|top| Arc::ptr_eq(&top, sp)));
-        let mut st = lock_spin(&sp.state);
+        let mut st = sp.state.lock();
         st.dead = true;
         sp.uncount(self, &mut st);
     }
 
     // 公開されている分割点から手を1つ取る。under を指定したら、その分割点の下にあるものに限る
     fn find_work(&self, under: Option<&Arc<SplitPoint>>) -> Option<(Arc<SplitPoint>, usize, i8)> {
-        for _ in 0..4 {
+        // 手があるのに None を返すと、呼んだ側が眠ってしまうので、配る手のある分割点が無くなるまで探し直す
+        loop {
             // ルートに近い分割点ほど部分木が大きく、やりとりが少なくて済む
             let mut chosen: Option<Arc<SplitPoint>> = None;
             let mut chosen_key = (true, i8::MAX);
@@ -236,9 +225,7 @@ impl Shared {
                 if slot.avail.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
-                let Some(splits) = slot.splits.try_lock() else {
-                    continue;
-                };
+                let splits = slot.splits.lock();
                 for sp in splits.iter() {
                     if sp.exhausted.load(Ordering::Relaxed) {
                         continue;
@@ -266,42 +253,24 @@ impl Shared {
                 return Some((sp, index, alpha));
             }
         }
-        None
     }
 
-    // epoch が変わる（分割点が公開される、手伝いが終わる、など）まで待つ。
-    // epoch は、呼び出し側が待つ条件を確かめる前に読んだ値
+    // epoch が変わる（分割点が公開される、手伝いが終わる、など）まで眠って待つ。
+    // epoch は、呼び出し側が待つ条件を確かめる前に読んだ値。理由なく戻ることもある
     fn wait(&self, me: usize, epoch: usize) {
-        let start = Instant::now();
-        // しばらくはスピンして待つ。寝ると、起きるまでの遅れが大きい
-        let mut changed = false;
-        loop {
-            if self.epoch.load(Ordering::Relaxed) != epoch || self.finished.load(Ordering::Relaxed) {
-                changed = true;
-                break;
-            }
-            if start.elapsed() >= self.spin {
-                break;
-            }
-            for _ in 0..64 {
-                std::hint::spin_loop();
-            }
+        {
+            let mut parked = self.parked.lock();
+            parked.push(me);
+            self.nparked.store(parked.len(), Ordering::SeqCst);
         }
-        if !changed {
-            {
-                let mut parked = lock_spin(&self.parked);
-                parked.push(me);
-                self.nparked.store(parked.len(), Ordering::SeqCst);
-            }
-            // notify は epoch を増やしてから nparked を見るので、ここで変わっていなければ必ず起こしてもらえる
-            if self.epoch.load(Ordering::SeqCst) == epoch && !self.finished.load(Ordering::SeqCst) {
-                thread::park();
-            }
-            let mut parked = lock_spin(&self.parked);
-            if let Some(i) = parked.iter().position(|&id| id == me) {
-                parked.swap_remove(i);
-                self.nparked.store(parked.len(), Ordering::SeqCst);
-            }
+        // notify は epoch を増やしてから nparked を見るので、ここで変わっていなければ必ず起こしてもらえる
+        if self.epoch.load(Ordering::SeqCst) == epoch && !self.finished.load(Ordering::SeqCst) {
+            thread::park();
+        }
+        let mut parked = self.parked.lock();
+        if let Some(i) = parked.iter().position(|&id| id == me) {
+            parked.swap_remove(i);
+            self.nparked.store(parked.len(), Ordering::SeqCst);
         }
     }
 }
@@ -367,7 +336,7 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
         }
         if alpha < tmp && tmp < beta {
             // ほかのスレッドが alpha を上げていたら、その値から探索し直す
-            let lower = max(tmp, lock_spin(&sp.state).alpha);
+            let lower = max(tmp, sp.state.lock().alpha);
             if lower < beta {
                 let (cres, _) = ybwc_intro(
                     ctx,
@@ -385,7 +354,7 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
     })();
     let mut opened = false;
     let wake_owner = {
-        let mut st = lock_spin(&sp.state);
+        let mut st = sp.state.lock();
         st.running -= 1;
         if let Some((_, true)) = result {
             // 長男がもう終わっていたら、すぐ配り直す
@@ -537,7 +506,7 @@ fn ybwc_body<Eval: Evaluator>(
         );
         let mut requeued = false;
         let keep = {
-            let mut st = lock_spin(&sp.state);
+            let mut st = sp.state.lock();
             sp.speculative.store(false, Ordering::Relaxed);
             match eldest {
                 // 弟がカットした（長男の探索はそれで打ち切られた）か、祖先で打ち切られた
@@ -641,7 +610,7 @@ fn ybwc_body<Eval: Evaluator>(
     loop {
         let epoch = ctx.shared.epoch.load(Ordering::SeqCst);
         {
-            let st = lock_spin(&sp.state);
+            let st = sp.state.lock();
             if st.cut || (st.running == 0 && st.remaining == 0) {
                 break;
             }
@@ -664,7 +633,7 @@ fn ybwc_body<Eval: Evaluator>(
     if aborted(ctx, parent) {
         return None;
     }
-    let st = lock_spin(&sp.state);
+    let st = sp.state.lock();
     Some((st.res, st.best))
 }
 
@@ -786,7 +755,6 @@ pub fn ybwc<Eval: Evaluator>(
         finished: Arc::new(AtomicBool::new(false)),
         epoch: AtomicUsize::new(0),
         threads: (0..num_threads).map(|_| OnceLock::new()).collect(),
-        spin: Duration::from_micros(solve_obj.params.ybwc_spin_us),
         split_all: solve_obj.params.ybwc_split_all,
         help_closed: solve_obj.params.ybwc_help_closed,
         cut_wait: solve_obj.params.ybwc_cut_wait,
