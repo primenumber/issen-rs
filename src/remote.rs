@@ -64,6 +64,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         static_ordering_limit: 5,
         selective_margins: Vec::new(),
         selective_min_empties: 20,
+        aspiration: false,
         pin_threads: false,
     };
     let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
