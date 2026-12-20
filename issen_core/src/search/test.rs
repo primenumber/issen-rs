@@ -168,12 +168,13 @@ fn bench_move_ordering(b: &mut Bencher) {
 
 // 事前パス（選択的探索）を行っても、完全読みの結果が変わらないこと。
 // 並列部分を空きマスの少ない局面まで広げて、事前パスでのカットと、ヒントの手を先に試す経路を通す
-fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm) {
+fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm, margins: &[i8], aspiration: bool) {
     let mut solve_obj = setup_for_test();
     solve_obj.params.parallel_algorithm = algorithm;
     solve_obj.params.parallel_empties_limit = 5;
     solve_obj.params.res_cache_limit = 5;
-    solve_obj.params.selective_margins = vec![2, 6];
+    solve_obj.params.selective_margins = margins.to_vec();
+    solve_obj.params.aspiration = aspiration;
     solve_obj.params.selective_min_empties = 0;
     let dataset = load_stress_test_set();
     let mut hinted = 0;
@@ -205,17 +206,70 @@ fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm) {
 
 #[test]
 fn test_selective_pre_pass_single_thread() {
-    check_selective_pre_pass(1, ParallelAlgorithm::Ybwc);
+    check_selective_pre_pass(1, ParallelAlgorithm::Ybwc, &[2, 6], true);
 }
 
 #[test]
 fn test_selective_pre_pass_parallel() {
-    check_selective_pre_pass(8, ParallelAlgorithm::Ybwc);
+    check_selective_pre_pass(8, ParallelAlgorithm::Ybwc, &[2, 6], true);
 }
 
 #[test]
 fn test_selective_pre_pass_parallel_abdada() {
-    check_selective_pre_pass(8, ParallelAlgorithm::Abdada);
+    check_selective_pre_pass(8, ParallelAlgorithm::Abdada, &[2, 6], true);
+}
+
+#[test]
+fn test_selective_pre_pass_without_aspiration() {
+    check_selective_pre_pass(8, ParallelAlgorithm::Ybwc, &[2, 6], false);
+}
+
+#[test]
+fn test_aspiration_window() {
+    // 最終スコアは偶数なので、偶数の見積もりではその値だけ、奇数の見積もりでは両隣の偶数が窓に入る
+    assert_eq!(aspiration_window(-10), (-11, -9));
+    assert_eq!(aspiration_window(0), (-1, 1));
+    assert_eq!(aspiration_window(19), (17, 21));
+    assert_eq!(aspiration_window(-9), (-11, -7));
+}
+
+// 見積もりが上下に外れても、正しいスコアと最善の手を返すこと
+fn check_aspiration(num_threads: usize, algorithm: ParallelAlgorithm) {
+    let mut solve_obj = setup_for_test();
+    solve_obj.params.parallel_algorithm = algorithm;
+    solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.res_cache_limit = 5;
+    let full = (-(BOARD_SIZE as i8), BOARD_SIZE as i8);
+    for &(board, desired) in load_stress_test_set().iter() {
+        for diff in [-20, -3, -2, -1, 0, 1, 2, 3, 20] {
+            let estimate = (desired + diff).clamp(-64, 64);
+            solve_obj.cache_generation += 1;
+            // 前の見積もりでの結果を使わないよう、置換表を空にする
+            solve_obj.res_cache = Arc::new(ResCacheTable::new(16, 256));
+            let (res, best, _) = solve_aspiration(&mut solve_obj, board, full, false, 0, Some(num_threads), estimate);
+            assert_eq!(res, desired, "estimate {} of {:?}", estimate, board);
+            if let Some(Hand::Play(pos)) = best {
+                let next = board.play(pos).unwrap();
+                let (next_res, _) = crate::endgame::solve_inner(&mut solve_obj, next, full, false);
+                assert_eq!(-next_res, desired, "best move {} (estimate {}) of {:?}", pos, estimate, board);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_aspiration_single_thread() {
+    check_aspiration(1, ParallelAlgorithm::Ybwc);
+}
+
+#[test]
+fn test_aspiration_parallel() {
+    check_aspiration(8, ParallelAlgorithm::Ybwc);
+}
+
+#[test]
+fn test_aspiration_parallel_abdada() {
+    check_aspiration(8, ParallelAlgorithm::Abdada);
 }
 
 // 事前パスの上下界は、同じパスが書いたものだけを使うこと

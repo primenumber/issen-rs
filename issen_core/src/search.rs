@@ -99,6 +99,10 @@ pub struct SearchParams {
     pub selective_margins: Vec<i8>,
     /// ルートの空きマスがこれ以上のときだけ事前パスを行う
     pub selective_min_empties: i8,
+    /// 事前パスを行ったとき、完全読みのルートの窓を事前パスの値の周りに絞る（`aspiration_window`）。
+    /// 外れたら、残りの側を探索し直す。事前パスが悪い手を最善手と同点に見積もって先頭に残しても、
+    /// その手の正確な値を求めずに済む（FFO #57 はどちらの手が残るかが実行ごとに変わり、完全読みが約 1G か約 11G ノードになっていた）
+    pub aspiration: bool,
     /// 探索スレッド数が使える CPU の数と同じとき、スレッドを1つずつ別々の CPU へ固定する（Linux のみ）。
     /// ほかのプロセスで CPU が埋まっているマシンでは、固定しないとスレッドが同じ CPU に偏って遅くなる
     /// （nice 19 のプロセスで全 CPU が埋まった 7950X3D で、25 石空きの局面が 2〜4 割）。
@@ -127,6 +131,7 @@ impl Default for SearchParams {
             static_ordering_limit: 5,
             selective_margins: vec![4, 8, 16],
             selective_min_empties: 24,
+            aspiration: true,
             pin_threads: true,
         }
     }
@@ -704,7 +709,8 @@ pub fn solve<Eval: Evaluator>(
     solve_parallel(solve_obj, board, (alpha, beta), passed, depth, num_threads)
 }
 
-// 完全読みの前に、選択的探索（事前パス）で hint_cache に最善手を入れておく。戻り値は事前パスの統計
+// 完全読みの前に、選択的探索（事前パス）で hint_cache に最善手を入れておく。
+// 戻り値は事前パスの統計と、最後のパスが求めたルートの値（事前パスを行わなければ None）
 fn selective_pre_passes<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
@@ -712,19 +718,72 @@ fn selective_pre_passes<Eval: Evaluator>(
     passed: bool,
     depth: i8,
     num_threads: Option<usize>,
-) -> SolveStat {
+) -> (SolveStat, Option<i8>) {
     let mut stat = SolveStat::zero();
+    let mut value = None;
     if popcnt(board.empty()) < solve_obj.params.selective_min_empties {
-        return stat;
+        return (stat, value);
     }
     for margin in solve_obj.params.selective_margins.clone() {
         solve_obj.selective = Some(margin as i32 * solve_obj.evaluator.score_scale() as i32);
         solve_obj.hint_generation = solve_obj.hint_generation.wrapping_add(1);
-        let (_, _, pass_stat) = ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+        let (res, _, pass_stat) = ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads);
         stat.merge(pass_stat);
+        value = Some(res);
     }
     solve_obj.selective = None;
-    stat
+    (stat, value)
+}
+
+// 見積もり estimate の周りに絞った、完全読みのルートの窓（両端は含まない）。
+// 最終スコアは必ず偶数なので、estimate が奇数のときに ±1 の窓を使うと必ず外れる。そこで ±2 にして、両隣の偶数を窓に入れる
+fn aspiration_window(estimate: i8) -> (i8, i8) {
+    let width = if estimate % 2 == 0 { 1 } else { 2 };
+    (estimate - width, estimate + width)
+}
+
+// 1回の完全読み
+fn solve_exact<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    window: (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+) -> (i8, Option<Hand>, SolveStat) {
+    match solve_obj.params.parallel_algorithm {
+        ParallelAlgorithm::Abdada => simplified_abdada(solve_obj, board, window, passed, depth, num_threads),
+        ParallelAlgorithm::Ybwc => ybwc(solve_obj, board, window, passed, depth, num_threads),
+    }
+}
+
+// 見積もり estimate の周りの窓で完全読みをして、外れたら残りの側を探索し直す
+fn solve_aspiration<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+    estimate: i8,
+) -> (i8, Option<Hand>, SolveStat) {
+    let (low, high) = aspiration_window(estimate);
+    if low <= alpha || beta <= high {
+        return solve_exact(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+    }
+    let (res, best, mut stat) = solve_exact(solve_obj, board, (low, high), passed, depth, num_threads);
+    // 窓の中か、呼び出し側の窓の外だと分かったら、探索し直さなくてよい
+    if (low < res && res < high) || res <= alpha || beta <= res {
+        return (res, best, stat);
+    }
+    // res は、下に外れたら値の上界、上に外れたら下界。res そのものが値のこともあるので、窓に含める
+    let window = if res <= low { (alpha, res + 1) } else { (res - 1, beta) };
+    let (res2, best2, stat2) = solve_exact(solve_obj, board, window, passed, depth, num_threads);
+    stat.merge(stat2);
+    // 上に外れて値が変わらなければ、1回目の手がその値以上だと証明できている。
+    // 2回目は、置換表の下界で窓が狭まって、どの手も alpha を超えないまま終わることがある
+    let best = if res >= high && res2 == res { best.or(best2) } else { best2 };
+    (res2, best, stat)
 }
 
 fn solve_parallel<Eval: Evaluator>(
@@ -735,10 +794,12 @@ fn solve_parallel<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
-    let pre_stat = selective_pre_passes(solve_obj, board, (alpha, beta), passed, depth, num_threads);
-    let (res, best, mut stat) = match solve_obj.params.parallel_algorithm {
-        ParallelAlgorithm::Abdada => simplified_abdada(solve_obj, board, (alpha, beta), passed, depth, num_threads),
-        ParallelAlgorithm::Ybwc => ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads),
+    let (pre_stat, estimate) = selective_pre_passes(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+    let (res, best, mut stat) = match estimate {
+        Some(estimate) if solve_obj.params.aspiration => {
+            solve_aspiration(solve_obj, board, (alpha, beta), passed, depth, num_threads, estimate)
+        }
+        _ => solve_exact(solve_obj, board, (alpha, beta), passed, depth, num_threads),
     };
     stat.merge(pre_stat);
     (res, best, stat)

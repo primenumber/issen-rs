@@ -317,6 +317,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         static_ordering_limit: 5,
         selective_margins: Vec::new(),
         selective_min_empties: 20,
+        aspiration: false,
         pin_threads: false,
     };
     let mut solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, search_params, 0);
