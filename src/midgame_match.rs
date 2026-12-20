@@ -19,7 +19,7 @@ use std::time::Instant;
 fn new_searcher(evaluator: &Arc<PatternLinearEvaluator>, params: MidgameParams) -> Searcher<PatternLinearEvaluator> {
     Searcher {
         evaluator: evaluator.clone(),
-        cache: Arc::new(EvalCacheTable::new(256, 1024)),
+        cache: Arc::new(EvalCacheTable::new(1024, 1024)),
         timer: None,
         node_count: 0,
         cache_generation: 0,
@@ -170,6 +170,8 @@ struct PlayerConfig {
     params: MidgameParams,
     // 探索スレッド数
     threads: usize,
+    // 1 手の持ち時間（ミリ秒）
+    time_ms: u128,
     // 0 でなければ、空きマスがこの数以下の局面で、中盤探索の手を勝敗読みで確かめる
     wld_empties: i8,
     // 勝敗読みをするとき、中盤探索に使う時間の割合
@@ -181,7 +183,6 @@ fn play_game(
     opening: Board,
     a_is_first: bool,
     configs: &[PlayerConfig; 2],
-    time_ms: u128,
     endgame_empties: i8,
 ) -> GameResult {
     let mut players = configs.clone().map(|config| Player {
@@ -240,6 +241,7 @@ fn play_game(
         }
         let player = &mut players[turn];
         let config = &configs[turn];
+        let time_ms = config.time_ms;
         let start = Instant::now();
         let use_wld = popcnt(board.empty()) <= config.wld_empties;
         player.searcher.timer = Some(Timer {
@@ -362,12 +364,20 @@ pub fn midgame_match(matches: &ArgMatches) {
         PlayerConfig {
             params: params_a,
             threads: *matches.get_one::<usize>("threads-a").unwrap(),
+            time_ms: matches
+                .get_one::<u128>("time-a")
+                .copied()
+                .unwrap_or(time_ms),
             wld_empties: *matches.get_one::<i8>("wld-a").unwrap(),
             wld_ratio: *matches.get_one::<f64>("wld-ratio").unwrap(),
         },
         PlayerConfig {
             params: params_b,
             threads: *matches.get_one::<usize>("threads-b").unwrap(),
+            time_ms: matches
+                .get_one::<u128>("time-b")
+                .copied()
+                .unwrap_or(time_ms),
             wld_empties: *matches.get_one::<i8>("wld-b").unwrap(),
             wld_ratio: *matches.get_one::<f64>("wld-ratio").unwrap(),
         },
@@ -392,22 +402,8 @@ pub fn midgame_match(matches: &ArgMatches) {
     let results: Vec<(GameResult, GameResult)> = openings
         .par_iter()
         .map(|&opening| {
-            let r1 = play_game(
-                &evaluator,
-                opening,
-                true,
-                &configs,
-                time_ms,
-                endgame_empties,
-            );
-            let r2 = play_game(
-                &evaluator,
-                opening,
-                false,
-                &configs,
-                time_ms,
-                endgame_empties,
-            );
+            let r1 = play_game(&evaluator, opening, true, &configs, endgame_empties);
+            let r2 = play_game(&evaluator, opening, false, &configs, endgame_empties);
             let c = done.fetch_add(1, Ordering::Relaxed) + 1;
             if c % 20 == 0 {
                 eprintln!("{c}/{games} pairs ({:.0}s)", start.elapsed().as_secs_f64());

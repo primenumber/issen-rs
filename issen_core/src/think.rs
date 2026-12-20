@@ -64,6 +64,9 @@ pub struct MidgameParams {
     pub iir_min_depth: i32,
     /// 並列探索で、最も深く読んだスレッドの手ではなく、スレッドの投票で手を選ぶ
     pub thread_voting: bool,
+    /// 並列探索で、補助スレッド（番号 1 以上）が反復深化の深さをスレッドごとにずらして飛ばす。
+    /// false なら全スレッドが同じ深さを順に探索する
+    pub smp_skip_depths: bool,
 }
 
 impl Default for MidgameParams {
@@ -85,6 +88,7 @@ impl Default for MidgameParams {
             etc_min_depth: 0,
             iir_min_depth: 0,
             thread_voting: false,
+            smp_skip_depths: true,
         }
     }
 }
@@ -105,6 +109,7 @@ impl MidgameParams {
             etc_min_depth: 0,
             iir_min_depth: 0,
             thread_voting: false,
+            smp_skip_depths: true,
             ..Self::default()
         }
     }
@@ -768,7 +773,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let scale = self.evaluator.score_scale();
 
         for depth in (min_depth + 1)..=max_depth {
-            if thread_id > 0 {
+            if thread_id > 0 && self.params.smp_skip_depths {
                 let idx = (thread_id - 1) % 20;
                 if ((depth + skip_phase[idx]) / skip_size[idx]) % 2 == 1 {
                     continue;

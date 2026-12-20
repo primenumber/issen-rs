@@ -489,6 +489,18 @@ fn main() {
                         .help("Search threads of B"),
                 )
                 .arg(
+                    Arg::new("time-a")
+                        .long("time-a")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move of A in milliseconds (default: -t)"),
+                )
+                .arg(
+                    Arg::new("time-b")
+                        .long("time-b")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move of B in milliseconds (default: -t)"),
+                )
+                .arg(
                     Arg::new("wld-a")
                         .long("wld-a")
                         .default_value("0")
