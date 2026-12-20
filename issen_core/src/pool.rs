@@ -4,14 +4,12 @@ use parking_lot::{Condvar, Mutex};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 // 常駐するスレッドの集まり。スレッドごとに文脈（T）を1つ持ち、run で全スレッドに同じ処理をさせる。
 // 番号 0 の仕事は、run を呼んだスレッドが自分で実行する（常駐するスレッドの番号は 1 から）。
-// 呼んだスレッドが眠って待つと、仕事を終えてスピンしている常駐スレッドに CPU を取られて、
-// 起きるのが数ミリ秒遅れるため。
+// 呼んだスレッドを眠らせて起こし直す手間が省け、スレッドの数も CPU の数を超えない。
+// 仕事を待つスレッドも、全スレッドが終わるのを待つ run も、スピンせずに Condvar で眠る。
 //
 // 探索のたびにスレッドを作ると、スレッドごとの文脈を作り直す手間がかかるうえ、
 // ほかのプロセスで CPU が埋まっているマシンでは、まとめて作ったスレッドが同じ CPU に偏って置かれ、
@@ -37,10 +35,6 @@ struct PoolState {
 struct PoolShared<T> {
     contexts: Vec<Mutex<T>>,
     state: Mutex<PoolState>,
-    // state.seq の写し。次の仕事をスピンして待つスレッドが、ロックを取らずに読む
-    seq: AtomicU64,
-    // state.remaining の写し。run が、常駐スレッドの終わるのをスピンして待つときに読む
-    remaining: AtomicUsize,
     job_cv: Condvar,
     done_cv: Condvar,
 }
@@ -50,10 +44,6 @@ pub(crate) struct WorkerPool<T: Send + 'static> {
     handles: Vec<JoinHandle<()>>,
     pinned: bool,
 }
-
-// 仕事を終えたスレッドが、眠る前に次の仕事をスピンして待つ時間。
-// 続けて探索するとき（事前パスと完全読みなど）に、スレッドを起こす遅れを避ける
-const SPIN_BEFORE_SLEEP: Duration = Duration::from_millis(2);
 
 // 呼び出したスレッドが使える CPU の集合。固定を解くときに restore_affinity へ渡す
 #[cfg(target_os = "linux")]
@@ -103,12 +93,6 @@ fn restore_affinity(_affinity: &Affinity) {}
 fn worker_loop<T>(shared: &PoolShared<T>, id: usize) {
     let mut last_seq = 0;
     loop {
-        let spin_start = Instant::now();
-        while shared.seq.load(Ordering::Relaxed) == last_seq && spin_start.elapsed() < SPIN_BEFORE_SLEEP {
-            for _ in 0..64 {
-                std::hint::spin_loop();
-            }
-        }
         let job = {
             let mut state = shared.state.lock();
             loop {
@@ -129,7 +113,6 @@ fn worker_loop<T>(shared: &PoolShared<T>, id: usize) {
             state.panic.get_or_insert(payload);
         }
         state.remaining -= 1;
-        shared.remaining.store(state.remaining, Ordering::Release);
         if state.remaining == 0 {
             shared.done_cv.notify_one();
         }
@@ -149,8 +132,6 @@ impl<T: Send + 'static> WorkerPool<T> {
                 shutdown: false,
                 panic: None,
             }),
-            seq: AtomicU64::new(0),
-            remaining: AtomicUsize::new(0),
             job_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
@@ -207,9 +188,7 @@ impl<T: Send + 'static> WorkerPool<T> {
             let mut state = shared.state.lock();
             state.job = Some(job_ptr);
             state.remaining = workers;
-            shared.remaining.store(workers, Ordering::Release);
             state.seq += 1;
-            shared.seq.store(state.seq, Ordering::Relaxed);
             shared.job_cv.notify_all();
         }
         // 常駐スレッドを固定しているなら、自分も仕事のあいだだけ、空けてある CPU に固定する
@@ -217,13 +196,6 @@ impl<T: Send + 'static> WorkerPool<T> {
         let old_affinity = if self.pinned { pin_current_thread(0) } else { None };
         // 自分がパニックしても、常駐スレッドが job を使い終わるまでは戻らない
         let result0 = catch_unwind(AssertUnwindSafe(|| f(0, context0)));
-        // 常駐スレッドはふつうすぐに終わるので、しばらくはスピンして待つ
-        let spin_start = Instant::now();
-        while shared.remaining.load(Ordering::Acquire) != 0 && spin_start.elapsed() < SPIN_BEFORE_SLEEP {
-            for _ in 0..64 {
-                std::hint::spin_loop();
-            }
-        }
         let panic = {
             let mut state = shared.state.lock();
             while state.remaining != 0 {

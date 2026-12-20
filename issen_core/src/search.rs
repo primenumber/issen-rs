@@ -67,8 +67,6 @@ pub struct SearchParams {
     /// YBWC: PV の局面で、前のパス（事前パス）が求めた値を見積もりにして、
     /// 弟の手を長男と並行に探索する（事前パスの中では、前のパスの値が無ければ評価値を見積もりにする）
     pub ybwc_pv_split: bool,
-    /// YBWC: 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
-    pub ybwc_spin_us: u64,
     /// move ordering で評価値が最善手より大きく劣る手を探索しない（完全読みではなくなる）
     pub reduce: bool,
     /// この深さ以上では並列探索をやめて逐次探索に移る
@@ -116,7 +114,6 @@ impl Default for SearchParams {
             ybwc_cut_wait: 2,
             ybwc_all_wait: 1,
             ybwc_pv_split: true,
-            ybwc_spin_us: 10000,
             reduce: false,
             parallel_depth_limit: 16,
             parallel_empties_limit: 15,
