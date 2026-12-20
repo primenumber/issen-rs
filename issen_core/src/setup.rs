@@ -34,6 +34,8 @@ pub struct SolverConfig {
     pub res_cache: TableSize,
     /// 評価値探索の共有置換表
     pub eval_cache: TableSize,
+    /// 事前パス（選択的探索）の置換表。完全読みで最初に試す手を引くのに使う
+    pub hint_cache: TableSize,
     /// スレッドごとの完全読みの置換表のエントリ数
     pub local_res_cache_entries: usize,
     pub search: SearchParams,
@@ -51,6 +53,10 @@ impl Default for SolverConfig {
             },
             eval_cache: TableSize {
                 buckets: 2048,
+                entries_per_bucket: 16384,
+            },
+            hint_cache: TableSize {
+                buckets: 256,
                 entries_per_bucket: 16384,
             },
             local_res_cache_entries: 65536,
@@ -82,6 +88,7 @@ impl SolverConfig {
         for (name, size) in [
             ("res_cache", &self.res_cache),
             ("eval_cache", &self.eval_cache),
+            ("hint_cache", &self.hint_cache),
         ] {
             ensure!(
                 size.buckets > 0 && size.entries_per_bucket > 0,
@@ -125,6 +132,10 @@ pub fn setup_with_config(config: &SolverConfig) -> SolveObj<PatternLinearEvaluat
     if let Some(path) = &config.ordering_eval_table {
         solve_obj.ordering_evaluator = Arc::new(PatternLinearEvaluator::load(path).unwrap());
     }
+    solve_obj.hint_cache = Arc::new(ResCacheTable::new(
+        config.hint_cache.buckets,
+        config.hint_cache.entries_per_bucket,
+    ));
     solve_obj.local_res_cache = LocalResCache::new(config.local_res_cache_entries);
     solve_obj
 }

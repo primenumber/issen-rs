@@ -109,9 +109,15 @@ impl CacheElement for ResCache {
     fn merge(&mut self, that: &Self) {
         let lower = self.lower.max(that.lower);
         let upper = self.upper.min(that.upper);
+        // 最善手は、下界を決めた側のものを残す（下界が同じなら、手を持っているほう。どちらも持っていれば元のまま）。
+        // あとから書いた側を無条件に採ると、低い下界しか示していない手で、正しい最善手を上書きしてしまう
+        let keep_best = !self.best.unpack().is_none()
+            && (self.lower > that.lower || self.lower == that.lower || that.best.unpack().is_none());
+        let best = if keep_best { self.best } else { that.best };
         *self = that.clone();
         self.lower = lower;
         self.upper = upper;
+        self.best = best;
     }
 }
 
@@ -339,18 +345,45 @@ pub struct ResCacheTable {
     clusters: Vec<AtomicResCluster>,
 }
 
+/// `vec` が確保している領域（容量の分）に、透過的ヒュージページを使うようカーネルに頼む（Linux のみ）。
+/// 置換表は数百 MB をランダムに参照するので、4KB ページだと TLB ミスが多い。
+/// THP が madvise モード（Ubuntu の既定）のシステムでは、頼まないとヒュージページにならない
+fn advise_huge_pages<T>(vec: &Vec<T>) {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE_PAGE: usize = 2 << 20;
+        let start = vec.as_ptr() as usize;
+        let end = start + vec.capacity() * std::mem::size_of::<T>();
+        // ページ境界に揃っている内側だけを対象にする
+        let aligned_start = start.next_multiple_of(4096);
+        let aligned_end = end & !4095;
+        if aligned_end > aligned_start && aligned_end - aligned_start >= HUGE_PAGE {
+            // 失敗しても通常のページのまま動くので、戻り値は見ない
+            unsafe {
+                libc::madvise(
+                    aligned_start as *mut libc::c_void,
+                    aligned_end - aligned_start,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = vec;
+}
+
 impl ResCacheTable {
     /// エントリ数は `buckets` × `capacity_per_bucket`（バケットは分けない。設定の互換のための引数）
     pub fn new(buckets: usize, capacity_per_bucket: usize) -> ResCacheTable {
         let clusters = (buckets * capacity_per_bucket).div_ceil(RES_CACHE_SLOTS).max(1);
-        ResCacheTable {
-            clusters: (0..clusters)
-                .map(|_| AtomicResCluster {
-                    words: std::array::from_fn(|_| AtomicU64::new(0)),
-                    sequence: AtomicU64::new(0),
-                })
-                .collect(),
-        }
+        // 領域に触る前にヒュージページを頼んでおく（初期化の書き込みで、最初からヒュージページが割り当てられる）
+        let mut table = Vec::with_capacity(clusters);
+        advise_huge_pages(&table);
+        table.extend((0..clusters).map(|_| AtomicResCluster {
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+            sequence: AtomicU64::new(0),
+        }));
+        ResCacheTable { clusters: table }
     }
 
     #[inline]
@@ -361,6 +394,20 @@ impl ResCacheTable {
         unsafe { self.clusters.get_unchecked(index) }
     }
 
+    /// board のクラスタをキャッシュに読み込み始める。少しあとで get する局面に使う
+    #[inline]
+    pub fn prefetch(&self, board: Board) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let ptr = self.cluster(board) as *const AtomicResCluster as *const i8;
+            _mm_prefetch::<_MM_HINT_T0>(ptr);
+            _mm_prefetch::<_MM_HINT_T0>(ptr.add(64));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = board;
+    }
+
     pub fn get(&self, board: Board) -> Option<ResCache> {
         self.cluster(board)
             .snapshot()?
@@ -369,6 +416,17 @@ impl ResCacheTable {
     }
 
     pub fn update(&self, new_elem: ResCache) {
+        self.update_impl(new_elem, true);
+    }
+
+    /// 同じ局面のエントリがあっても、世代が違えば上下界を引き継がずに置き換える
+    /// （世代ごとに上下界の意味が違う表で使う。最善手は、新しいエントリに無ければ引き継ぐ）
+    pub fn update_generation(&self, new_elem: ResCache) {
+        self.update_impl(new_elem, false);
+    }
+
+    #[inline]
+    fn update_impl(&self, new_elem: ResCache, merge_generations: bool) {
         let board = new_elem.board;
         let cluster = self.cluster(board);
         let Some(locked) = cluster.try_lock() else {
@@ -377,7 +435,15 @@ impl ResCacheTable {
         let elems: [ResCache; RES_CACHE_SLOTS] = std::array::from_fn(|slot| cluster.load(slot));
         if let Some(slot) = elems.iter().position(|elem| elem.has_key(board)) {
             let mut merged = elems[slot].clone();
-            merged.merge(&new_elem);
+            if merge_generations || merged.generation == new_elem.generation {
+                merged.merge(&new_elem);
+            } else {
+                let old_best = merged.best;
+                merged = new_elem.clone();
+                if merged.best.unpack().is_none() {
+                    merged.best = old_best;
+                }
+            }
             cluster.store(slot, &merged);
         } else {
             // 置き換え方は Cluster::update と同じ

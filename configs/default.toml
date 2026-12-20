@@ -25,7 +25,30 @@ entries_per_bucket = 16384
 buckets = 2048
 entries_per_bucket = 16384
 
+# 事前パス（選択的探索）の置換表。完全読みで最初に試す手を引くのに使う
+[hint_cache]
+buckets = 256
+entries_per_bucket = 16384
+
 [search]
+# 並列探索のアルゴリズム。"abdada"（Simplified ABDADA）か "ybwc"（Young Brothers Wait Concept）
+parallel_algorithm = "ybwc"
+# 以下の ybwc_... は parallel_algorithm = "ybwc" のときだけ使う。
+# 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
+ybwc_split_all = true
+# 仕事が無いスレッドが、まだ閉じている分割点（ybwc_cut_wait・ybwc_all_wait 待ち）の手を先読みする
+ybwc_help_closed = true
+# カットされる見込みの局面（CUT ノード）は、長男のあと弟がこの数だけ失敗するまで、
+# ほかに手伝える分割点が無いスレッドにしか手を配らない。
+# 既定の値（ybwc_cut_wait = 2、ybwc_all_wait = 1）は 64 スレッド以下で最良。
+# 96 スレッド以上では、どちらも 0 にしたほうが速い（192 スレッドで約 8%。64 スレッドでは約 3% 遅い）
+ybwc_cut_wait = 2
+# 長男を待たずに分割した局面についての、同じ意味の数
+ybwc_all_wait = 1
+# PV の局面で、前のパスが求めた値（事前パスの中では、無ければ評価値）を見積もりにして、弟の手を長男と並行に探索する
+ybwc_pv_split = true
+# 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
+ybwc_spin_us = 10000
 reduce = false
 parallel_depth_limit = 16
 # 空きマスがこれより少ない局面は逐次探索に移る
@@ -42,3 +65,12 @@ local_res_cache_limit = 10
 stability_cut_limit = 8
 ffs_ordering_limit = 6
 static_ordering_limit = 5
+# 完全読みの前に行う選択的探索（事前パス）のマージン（石数）。書いた順に1回ずつ行う。[] なら行わない。
+# 事前パスでは、評価値で手を並べ替える局面の null window 探索で、浅い評価値探索の値が窓から
+# この石数以上離れていたら、探索せずに打ち切る。結果は最善手だけを hint_cache に残し、完全読みで最初に試す
+selective_margins = [4, 8, 16]
+# ルートの空きマスがこれ以上のときだけ事前パスを行う
+selective_min_empties = 24
+# 探索スレッド数が使える CPU の数と同じとき、スレッドを1つずつ別々の CPU へ固定する（Linux のみ）。
+# ほかのプロセスで CPU が埋まっているマシンでは、固定しないとスレッドが同じ CPU に偏って遅くなる
+pin_threads = true

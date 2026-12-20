@@ -56,6 +56,7 @@ pub fn play(matches: &ArgMatches) -> Board {
                     timer: Some(timer),
                     node_count: 0,
                     cache_generation: solve_obj.cache_generation,
+                    reduce_shallow: false,
                 };
                 let (score, best, depth) = searcher.iterative_think(
                     board.board,
@@ -114,6 +115,7 @@ pub fn self_play(matches: &ArgMatches) -> Board {
                 timer: Some(timer),
                 node_count: 0,
                 cache_generation: solve_obj.cache_generation,
+                reduce_shallow: false,
             };
             let (score, best, depth, node_count) = think_parallel(
                 &searcher,
@@ -185,6 +187,7 @@ fn self_play_worker<Eval: Evaluator>(
                 timer: Some(timer),
                 node_count: 0,
                 cache_generation: solve_obj.cache_generation,
+                reduce_shallow: false,
             };
             let (_score, best, _depth) = searcher.iterative_think(
                 board.board,
@@ -290,6 +293,13 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
     let eval_cache = Arc::new(EvalCacheTable::new(512, 4096));
     let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
     let search_params = SearchParams {
+        parallel_algorithm: ParallelAlgorithm::Abdada,
+        ybwc_split_all: true,
+        ybwc_help_closed: true,
+        ybwc_cut_wait: 2,
+        ybwc_all_wait: 1,
+        ybwc_pv_split: true,
+        ybwc_spin_us: 10000,
         reduce: false,
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,
@@ -300,6 +310,9 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         stability_cut_limit: 8,
         ffs_ordering_limit: 6,
         static_ordering_limit: 5,
+        selective_margins: Vec::new(),
+        selective_min_empties: 20,
+        pin_threads: false,
     };
     let mut solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, search_params, 0);
     let sub_solver = Arc::new(SubSolver::new(&[]));
@@ -367,6 +380,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
                 timer: Some(timer),
                 node_count: 0,
                 cache_generation: solve_obj.cache_generation,
+                reduce_shallow: false,
             };
             let (score, best, depth, node_count) = think_parallel(
                 &searcher,

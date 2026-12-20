@@ -209,7 +209,12 @@ fn fastest_first<Eval: Evaluator>(
     // 並べ替えのキー: 上位 8 ビットが weighted_mobility、下位 8 ビットが nexts の添字。
     // 添字が一意なので、同じ weighted_mobility の手は生成順のまま並ぶ（安定ソートと同じ順序になる）
     let mut order = ArrayVec::<u32, MAX_FFS_NEXT>::new();
+    // 子局面が共有置換表を引くなら、並べ替えているあいだにクラスタを読み込み始めておく
+    let prefetch_children = popcnt(board.empty()) > solve_obj.params.res_cache_limit;
     for (next, _pos) in board.next_iter_with_mobility(mobility) {
+        if prefetch_children {
+            solve_obj.res_cache.prefetch(next);
+        }
         let next_mobility = next.mobility_bits();
         let weighted = weighted_mobility_from_bits(next_mobility);
         order.push(((weighted as u32) << 8) | nexts.len() as u32);
@@ -277,7 +282,15 @@ fn move_ordering_by_eval<Eval: Evaluator>(
     old_best: Option<Hand>,
     stat: &mut SolveStat,
 ) -> (i8, Option<Hand>) {
-    let v = move_ordering_impl(solve_obj, board, old_best);
+    if let Some((res, pos)) = etc_cut(solve_obj, board, beta) {
+        return (res, Some(pos));
+    }
+    let (v, estimate) = move_ordering_impl(solve_obj, board, old_best);
+    if let Some(estimate) = estimate
+        && let Some(res) = selective_cut(solve_obj, estimate, (alpha, beta))
+    {
+        return (res, Some(v[0].0));
+    }
     let mut res = -(BOARD_SIZE as i8);
     let mut best = None;
     stat.node_count += 1;
@@ -359,8 +372,13 @@ fn solve_inner_impl<Eval: Evaluator>(
             }
         }
         if rem < solve_obj.params.local_res_cache_limit {
-            fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat)
-        } else if rem < solve_obj.params.res_cache_limit {
+            return fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat);
+        }
+        // 並列探索が終わっていたら打ち切る。このあとの戻り値には意味が無いので、置換表には書かない
+        if solve_obj.check_stop() {
+            return 0;
+        }
+        if rem < solve_obj.params.res_cache_limit {
             let hash = board_hash(board);
             let res_cache = solve_obj.local_res_cache.get(board, hash);
             let lookup_result = make_lookup_result(res_cache, (&mut alpha, &mut beta));
@@ -369,6 +387,9 @@ fn solve_inner_impl<Eval: Evaluator>(
                 CacheLookupResult::NoCut(l, u, _) => (l, u),
             };
             let res = fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat);
+            if solve_obj.stopped {
+                return res;
+            }
             let record = make_record(
                 solve_obj.local_cache_generation,
                 board,
@@ -385,6 +406,9 @@ fn solve_inner_impl<Eval: Evaluator>(
                 CacheLookupResult::NoCut(l, u, _) => (l, u),
             };
             let res = fastest_first(solve_obj, board, (alpha, beta), passed, mobility, stat);
+            if solve_obj.stopped {
+                return res;
+            }
             update_table(
                 &solve_obj.res_cache,
                 solve_obj.cache_generation,
@@ -396,15 +420,14 @@ fn solve_inner_impl<Eval: Evaluator>(
             );
             res
         } else {
-            let (lower, upper, old_best) = match lookup_table(solve_obj, board, (&mut alpha, &mut beta)) {
+            let (lower, upper, old_best) = match lookup_upper(solve_obj, board, (&mut alpha, &mut beta)) {
                 CacheLookupResult::Cut(v) => return v,
                 CacheLookupResult::NoCut(l, u, b) => (l, u, b),
             };
             let (res, best) = move_ordering_by_eval(solve_obj, board, (alpha, beta), passed, old_best, stat);
-            if rem >= solve_obj.params.res_cache_limit {
-                update_table(
-                    &solve_obj.res_cache,
-                    solve_obj.cache_generation,
+            if rem >= solve_obj.params.res_cache_limit && !solve_obj.stopped {
+                update_upper(
+                    solve_obj,
                     board,
                     res,
                     best,

@@ -149,6 +149,15 @@ fn report_stats(stats: &[Stat]) {
         elapsed_sum,
         to_si(nodes_per_sec)
     );
+    // YBWC で、スレッドに仕事が無かった時間（全スレッドの和）
+    let wait_nanos = issen_core::ybwc::WAIT_NANOS.load(std::sync::atomic::Ordering::Relaxed);
+    if wait_nanos > 0 {
+        println!(
+            "[YBWC] idle: {:.3}s, waits: {}",
+            wait_nanos as f64 / 1e9,
+            issen_core::ybwc::WAIT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
 }
 
 const FFO_PROBLEM_SETS: [&str; 4] = ["1-19", "20-39", "40-59", "60-79"];
@@ -177,6 +186,26 @@ fn ffo_benchmark(matches: &ArgMatches) {
         .get_one::<usize>("threads")
         .copied()
         .or(config.threads);
+    // --file で指定した .obf ファイルを解く（指定したときは FFO の問題セットは -p で指定したものだけ解く）
+    let files = match matches.get_many::<String>("file") {
+        Some(f) => f.cloned().collect::<Vec<String>>(),
+        None => Vec::new(),
+    };
+    let problem_sets = if !files.is_empty() && matches.get_many::<String>("problems").is_none() {
+        Vec::new()
+    } else {
+        problem_sets
+    };
+    for file in &files {
+        let mut index = 1;
+        stats.extend(solve_ffo(
+            file,
+            &mut index,
+            &mut solve_obj,
+            &worker_urls,
+            num_threads,
+        ));
+    }
     for set in &problem_sets {
         // 番号は問題セット名の先頭の数字から始める（例: "40-59" なら 40）
         let mut index: usize = set.split('-').next().unwrap().parse().unwrap();
@@ -295,6 +324,13 @@ fn main() {
                         .short('c')
                         .long("config")
                         .help("Solver config file in TOML (see configs/default.toml)"),
+                )
+                .arg(
+                    Arg::new("file")
+                        .short('f')
+                        .long("file")
+                        .help("Problem file in .obf format to solve (FFO sets are solved only when -p is given)")
+                        .action(ArgAction::Append),
                 ),
         )
         .subcommand(

@@ -191,6 +191,7 @@ fn search<Eval: Evaluator>(
             timer: Some(timer),
             node_count: 0,
             cache_generation: solve_obj.cache_generation,
+            reduce_shallow: false,
         };
         let (_score, hand, _depth, _node_count) = think_parallel(
             &searcher,
