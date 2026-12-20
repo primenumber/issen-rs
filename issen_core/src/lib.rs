@@ -10,6 +10,7 @@ pub mod midgame;
 pub mod pattern_eval;
 pub mod search;
 pub mod setup;
+pub mod simd_endgame;
 pub mod table;
 #[cfg(test)]
 mod test_util;

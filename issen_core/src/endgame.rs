@@ -6,6 +6,7 @@ use crate::eval::*;
 use crate::hand::*;
 use crate::last_cache::*;
 use crate::search::*;
+use crate::simd_endgame::MoveOrdering;
 use crate::table::*;
 use arrayvec::ArrayVec;
 use std::cmp::max;
@@ -335,6 +336,12 @@ fn solve_inner_impl<Eval: Evaluator>(
         board.score()
     } else if rem == 1 {
         near_leaf(solve_obj, board, stat)
+    } else if rem <= solve_obj.params.lane_search_limit {
+        let ordering = MoveOrdering::from_index(solve_obj.params.lane_move_ordering as usize);
+        solve_obj.lane_solver.set_ordering(ordering);
+        let (res, node_count) = solve_obj.lane_solver.solve(board, (alpha, beta));
+        stat.node_count += node_count;
+        res
     } else if rem < solve_obj.params.static_ordering_limit && rem <= 4 {
         solve_small(
             &solve_obj.last_cache,

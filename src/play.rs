@@ -300,6 +300,8 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         stability_cut_limit: 8,
         ffs_ordering_limit: 6,
         static_ordering_limit: 5,
+        lane_search_limit: 0,
+        lane_move_ordering: 3,
     };
     let mut solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, search_params, 0);
     let sub_solver = Arc::new(SubSolver::new(&[]));

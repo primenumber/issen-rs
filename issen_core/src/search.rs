@@ -6,6 +6,7 @@ use crate::eval::*;
 use crate::hand::*;
 use crate::last_cache::*;
 use crate::midgame::*;
+use crate::simd_endgame::LaneSolver;
 use crate::table::*;
 use crate::think::*;
 use anyhow::Result;
@@ -58,6 +59,13 @@ pub struct SearchParams {
     pub ffs_ordering_limit: i8,
     /// 空きマスがこれ以上の局面は、マスの種類による静的な順序で手を並べる
     pub static_ordering_limit: i8,
+    /// 空きマスがこれ以下の局面は、レーン並列探索（`simd_endgame.rs` の `LaneSolver`）で解く。
+    /// 0 なら使わない。上限は `simd_endgame::MAX_EMPTIES`。
+    /// 実験用。手を並べ替えないのでノード数が増え、いまのところ使わないほうが速い
+    pub lane_search_limit: i8,
+    /// レーン並列探索で手を試す順序（`simd_endgame::MoveOrdering`）。
+    /// 0: 下位ビットから、1: 隅を先に、2: 偶数理論、3: 偶数理論 + 隅
+    pub lane_move_ordering: u8,
 }
 
 impl Default for SearchParams {
@@ -73,6 +81,8 @@ impl Default for SearchParams {
             stability_cut_limit: 8,
             ffs_ordering_limit: 6,
             static_ordering_limit: 5,
+            lane_search_limit: 0,
+            lane_move_ordering: 3,
         }
     }
 }
@@ -89,6 +99,8 @@ pub struct SolveObj<Eval: Evaluator> {
     // 同じ eval_cache を evaluator での探索と共有しないこと（置換表に違う評価関数の値が混ざる）
     pub ordering_evaluator: Arc<Eval>,
     pub last_cache: Arc<LastCache>,
+    // レーン並列探索の作業領域。スレッドごとに1つ持つ
+    pub lane_solver: Box<LaneSolver>,
     pub params: SearchParams,
     pub cache_generation: u32,
     pub local_cache_generation: u32,
@@ -121,6 +133,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             evaluator: self.evaluator.clone(),
             ordering_evaluator: self.ordering_evaluator.clone(),
             last_cache: self.last_cache.clone(),
+            lane_solver: Box::new(LaneSolver::new()),
             params: self.params.clone(),
             cache_generation: self.cache_generation.clone(),
             local_cache_generation: self.local_cache_generation.clone(),
@@ -145,6 +158,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             ordering_evaluator: evaluator.clone(),
             evaluator,
             last_cache: Arc::new(LastCache::new()),
+            lane_solver: Box::new(LaneSolver::new()),
             params,
             cache_generation,
             local_cache_generation: 0,
