@@ -46,6 +46,13 @@ async fn worker_impl<Eval: Evaluator>(
 
 async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let search_params = SearchParams {
+        parallel_algorithm: ParallelAlgorithm::Abdada,
+        ybwc_split_all: true,
+        ybwc_help_closed: true,
+        ybwc_cut_wait: 2,
+        ybwc_all_wait: 1,
+        ybwc_pv_split: true,
+        ybwc_spin_us: 10000,
         reduce: false,
         parallel_depth_limit: 16,
         parallel_empties_limit: 16,
@@ -56,6 +63,9 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         stability_cut_limit: 8,
         ffs_ordering_limit: 6,
         static_ordering_limit: 5,
+        selective_margins: Vec::new(),
+        selective_min_empties: 20,
+        pin_threads: false,
     };
     let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
     let res_cache = Arc::new(ResCacheTable::new(256, 65536));

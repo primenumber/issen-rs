@@ -20,6 +20,9 @@ num_cpus = "1"
 crossbeam-utils = "0.8"
 toml = "1.2.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rand = "0.10"
 rayon = "1"
@@ -27,3 +30,6 @@ rayon = "1"
 [features]
 default = []
 slow_pext = []
+# 着手可能位置の計算と評価関数の重みの参照に、512 ビット幅の AVX-512 を使う。
+# Zen 4（512 ビットの演算を 256 ビット2回で実行する）では差が出ない
+wide_avx512 = []

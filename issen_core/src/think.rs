@@ -232,6 +232,9 @@ pub struct Searcher<Eval: Evaluator> {
     pub cache_generation: u32,
     pub params: MidgameParams,
     pub history: History,
+    /// 深さ2・3の探索でも、評価値で手を並べ、見込みの薄い手を浅く読む
+    /// （完全読みの手の並べ替え用。false なら深さ4以上だけ）
+    pub reduce_shallow: bool,
 }
 
 impl<Eval: Evaluator> Clone for Searcher<Eval> {
@@ -244,6 +247,7 @@ impl<Eval: Evaluator> Clone for Searcher<Eval> {
             cache_generation: self.cache_generation.clone(),
             params: self.params.clone(),
             history: self.history.clone(),
+            reduce_shallow: self.reduce_shallow,
         }
     }
 }
@@ -378,7 +382,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         cut_node: bool,
     ) -> Option<(i16, Hand)> {
         const MAX_NEXT_COUNT: usize = 32;
-        let use_eval_depth = 4;
+        let use_eval_depth = if self.reduce_shallow { 2 } else { 4 };
         let pv_node = beta as i32 - alpha as i32 > 1;
         // 子局面とその着手可能位置
         let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
@@ -483,7 +487,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 if self.params.lmr_pv_less && pv_node {
                     reduce = max(DEPTH_SCALE, reduce - DEPTH_SCALE);
                 }
-                let next_depth = max(2 * DEPTH_SCALE, depth - reduce);
+                let next_depth = max((2 * DEPTH_SCALE).min(depth - DEPTH_SCALE), depth - reduce);
                 // null window で探索する子局面は、PV ノードからなら cut node、そうでなければ親と逆
                 let child_cut = pv_node || !cut_node;
                 let tmp = -self
@@ -634,7 +638,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         }
         let null_window = beta as i32 - alpha as i32 <= 1;
         let try_probcut = self.params.probcut && null_window && depth >= self.params.probcut_min_depth * DEPTH_SCALE;
-        if depth <= 3 * DEPTH_SCALE {
+        if depth <= if self.reduce_shallow { DEPTH_SCALE } else { 3 * DEPTH_SCALE } {
             if try_probcut {
                 if let Some(v) = self.probcut(board, alpha, beta, passed, depth, cut_node)? {
                     return Some((v, None));

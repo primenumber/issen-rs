@@ -1,6 +1,6 @@
 use crate::board::*;
 
-pub trait Evaluator: Send + Sync {
+pub trait Evaluator: Send + Sync + 'static {
     fn eval(&self, board: Board) -> i16;
     /// `eval` と同じ値を返す。`mobility` は `board.mobility_bits()` の値で、
     /// 呼ぶ側で計算済みのときに渡して計算を省く

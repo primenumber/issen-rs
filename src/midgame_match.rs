@@ -30,6 +30,7 @@ fn new_searcher(
         cache_generation: 0,
         params,
         history: Default::default(),
+        reduce_shallow: false,
     }
 }
 

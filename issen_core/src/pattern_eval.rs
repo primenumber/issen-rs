@@ -562,7 +562,26 @@ impl<const N: usize> PatternEvaluator<N> {
         }
     }
 
-    #[cfg(target_feature = "avx2")]
+    // feature "wide_avx512" 用。u16x16 を 32 ビットの 16 要素に広げて、1回の gather で引く
+    #[cfg(all(target_feature = "avx512f", feature = "wide_avx512"))]
+    #[inline]
+    fn lookup_patterns(param: &Parameters, vidx: [u16x16; N]) -> i32 {
+        unsafe {
+            // 重みは 16 ビットで足し合わせる（wrap する）
+            let mut sum = _mm256_setzero_si256();
+            for (i, idx) in vidx.iter().enumerate() {
+                let offset = _mm512_add_epi32(
+                    _mm512_cvtepu16_epi32((*idx).into()),
+                    _mm512_loadu_si512(param.offsets.get_unchecked(16 * i) as *const u32 as *const __m512i),
+                );
+                let weights = _mm512_i32gather_epi32(offset, param.pattern_weights.as_ptr() as *const i32, 2);
+                sum = _mm256_add_epi16(sum, _mm512_cvtepi32_epi16(weights));
+            }
+            u16x16::from(sum).reduce_sum() as i16 as i32
+        }
+    }
+
+    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", feature = "wide_avx512"))))]
     #[inline]
     fn lookup_patterns(param: &Parameters, vidx: [u16x16; N]) -> i32 {
         // u16x16 を 32 ビットの 8 要素ずつ（要素 0-7 と 8-15）に広げる

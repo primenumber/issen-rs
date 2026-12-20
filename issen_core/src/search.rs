@@ -6,8 +6,10 @@ use crate::eval::*;
 use crate::hand::*;
 use crate::last_cache::*;
 use crate::midgame::*;
+use crate::pool::WorkerPool;
 use crate::table::*;
 use crate::think::*;
+use crate::ybwc::*;
 use anyhow::Result;
 use arrayvec::ArrayVec;
 use crc64::Crc64;
@@ -15,6 +17,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::cmp::{max, min};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
@@ -33,11 +36,40 @@ pub struct SolveResponse {
     pub st_cut_count: usize,
 }
 
+/// 並列探索のアルゴリズム
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParallelAlgorithm {
+    /// Simplified ABDADA（`midgame.rs`）。全スレッドがルートから同じ探索を行い、置換表を介して協調する
+    Abdada,
+    /// Young Brothers Wait Concept（`ybwc.rs`）。長男の探索が終わった局面の残りの手を、空いているスレッドに配る
+    Ybwc,
+}
+
 /// 探索のパラメータ。空きマス数の閾値の意味は各フィールドのコメントを参照。
 /// 設定ファイル（`SolverConfig`）から読むときは、書かれていないフィールドに `Default` の値を使う。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchParams {
+    /// 並列探索のアルゴリズム
+    pub parallel_algorithm: ParallelAlgorithm,
+    /// YBWC: 全部の手を探索する見込みの局面（ALL ノード）を、長男の結果を待たずに分割する
+    pub ybwc_split_all: bool,
+    /// YBWC: 仕事が無いスレッドが、まだ閉じている分割点（`ybwc_cut_wait`・`ybwc_all_wait` 待ち）の手を先読みする
+    pub ybwc_help_closed: bool,
+    /// YBWC: カットされる見込みの局面（CUT ノード）は、長男のあと弟がこの数だけ失敗するまで、
+    /// ほかに手伝える分割点が無いスレッドにしか手を配らない。
+    /// 既定の値（`ybwc_cut_wait` 2、`ybwc_all_wait` 1）は 64 スレッド以下で最良。
+    /// 96 スレッド以上では、どちらも 0 にしたほうが速い（192 スレッドで約 8%。64 スレッドでは約 3% 遅い）
+    pub ybwc_cut_wait: usize,
+    /// YBWC: 長男を待たずに分割した局面は、手がこの数だけ失敗するまで、
+    /// ほかに手伝える分割点が無いスレッドにしか手を配らない
+    pub ybwc_all_wait: usize,
+    /// YBWC: PV の局面で、前のパス（事前パス）が求めた値を見積もりにして、
+    /// 弟の手を長男と並行に探索する（事前パスの中では、前のパスの値が無ければ評価値を見積もりにする）
+    pub ybwc_pv_split: bool,
+    /// YBWC: 仕事を待つスレッドが、眠る前にスピンして待つ時間（マイクロ秒）
+    pub ybwc_spin_us: u64,
     /// move ordering で評価値が最善手より大きく劣る手を探索しない（完全読みではなくなる）
     pub reduce: bool,
     /// この深さ以上では並列探索をやめて逐次探索に移る
@@ -59,11 +91,33 @@ pub struct SearchParams {
     pub ffs_ordering_limit: i8,
     /// 空きマスがこれ以上の局面は、マスの種類による静的な順序で手を並べる
     pub static_ordering_limit: i8,
+    /// 完全読みの前に行う選択的探索（事前パス）のマージン（石数）。書いた順に1回ずつ事前パスを行う。空なら行わない。
+    /// 事前パスでは、評価値で手を並べ替える局面（空きマスが `eval_ordering_limit` 以上）の null window 探索で、
+    /// 並べ替えに使った浅い探索の値が窓からこの石数以上離れていたら、探索せずにその側の結果を返す。
+    /// 事前パスの結果は最善手だけを別の置換表（`SolveObj::hint_cache`）に残し、
+    /// 後のパスと完全読みで最初に試す手に使う。事前パスは `parallel_algorithm` によらず YBWC で探索する。
+    /// 小さいマージンのパスは安く、空きマスの多い局面の手を当てる。最後の大きいマージンのパスは
+    /// 完全読みの 1〜3 割のノードを使うが、浅いパスが PV の手を間違えた問題（FFO #57 など）で効く
+    pub selective_margins: Vec<i8>,
+    /// ルートの空きマスがこれ以上のときだけ事前パスを行う
+    pub selective_min_empties: i8,
+    /// 探索スレッド数が使える CPU の数と同じとき、スレッドを1つずつ別々の CPU へ固定する（Linux のみ）。
+    /// ほかのプロセスで CPU が埋まっているマシンでは、固定しないとスレッドが同じ CPU に偏って遅くなる
+    /// （nice 19 のプロセスで全 CPU が埋まった 7950X3D で、25 石空きの局面が 2〜4 割）。
+    /// スレッド数が CPU の数より少ないときは、どの CPU を使うかをスケジューラに任せる
+    pub pin_threads: bool,
 }
 
 impl Default for SearchParams {
     fn default() -> Self {
         SearchParams {
+            parallel_algorithm: ParallelAlgorithm::Ybwc,
+            ybwc_split_all: true,
+            ybwc_help_closed: true,
+            ybwc_cut_wait: 2,
+            ybwc_all_wait: 1,
+            ybwc_pv_split: true,
+            ybwc_spin_us: 10000,
             reduce: false,
             parallel_depth_limit: 16,
             parallel_empties_limit: 15,
@@ -74,6 +128,9 @@ impl Default for SearchParams {
             stability_cut_limit: 8,
             ffs_ordering_limit: 6,
             static_ordering_limit: 5,
+            selective_margins: vec![4, 8, 16],
+            selective_min_empties: 24,
+            pin_threads: true,
         }
     }
 }
@@ -93,12 +150,29 @@ pub struct SolveObj<Eval: Evaluator> {
     pub params: SearchParams,
     pub cache_generation: u32,
     pub local_cache_generation: u32,
+    // 事前パス（選択的探索）の置換表。事前パスの結果は正確ではないので res_cache とは分けておき、
+    // 完全読みでは最善手だけを、最初に試す手として使う
+    pub hint_cache: Arc<ResCacheTable>,
+    // 事前パスの探索中なら、そのマージン（評価値の単位）。完全読みでは None
+    pub selective: Option<i32>,
+    // 並列探索が終わったことを知らせる印（YBWC が探索のあいだだけ設定する）。
+    // 逐次探索（solve_inner）は、置換表を使う局面に入るたびにこれを見て、立っていたら打ち切る
+    pub(crate) stop: Option<Arc<AtomicBool>>,
+    // 打ち切ったら true。このとき solve_inner の戻り値には意味が無い
+    pub(crate) stopped: bool,
+    // 逐次探索を途中で打ち切るかを調べる関数とその引数（YBWC が、祖先の分割点のカットを伝えるのに使う）
+    pub(crate) abort_probe: Option<(usize, fn(usize) -> bool)>,
+    // 事前パスごとに変える番号。hint_cache の上下界は、同じ番号のパスが書いたものだけを使う
+    pub hint_generation: u32,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
     // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
     // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
     ordering_searcher: Searcher<Eval>,
     /// 並列探索の部分で、この時刻を過ぎたら探索を打ち切る（`simplified_abdada_checked` が None を返す）
     pub deadline: Option<Instant>,
+    // 並列探索のスレッドと、スレッドごとのコンテキスト（この SolveObj の clone）。
+    // 探索のたびに作ると、スレッドごとの置換表の確保と初期化で数十ミリ秒かかるので、使い回す
+    pool: Option<WorkerPool<SolveObj<Eval>>>,
 }
 
 fn make_ordering_searcher<Eval: Evaluator>(
@@ -112,9 +186,10 @@ fn make_ordering_searcher<Eval: Evaluator>(
         timer: None,
         node_count: 0,
         cache_generation,
-        // 完全読みの move ordering は、以前と同じ探索で行う
+        // 完全読みの move ordering は、以前と同じ探索（と master の reduce_shallow）で行う
         params: MidgameParams::legacy(),
         history: Default::default(),
+        reduce_shallow: true,
     }
 }
 
@@ -130,10 +205,39 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             params: self.params.clone(),
             cache_generation: self.cache_generation.clone(),
             local_cache_generation: self.local_cache_generation.clone(),
+            hint_cache: self.hint_cache.clone(),
+            selective: self.selective,
+            stop: None,
+            stopped: false,
+            abort_probe: None,
+            hint_generation: self.hint_generation,
             ordering_searcher: self.ordering_searcher.clone(),
             deadline: self.deadline,
+            pool: None,
         }
     }
+}
+
+fn sync_arc<T>(dst: &mut Arc<T>, src: &Arc<T>) {
+    if !Arc::ptr_eq(dst, src) {
+        *dst = src.clone();
+    }
+}
+
+// 前の探索で使ったコンテキスト worker の設定と共有の表を、master に合わせる。
+// スレッドごとの置換表の中身は残す（局面の値の上下界なので、別の探索でもそのまま使える）
+fn sync_worker<Eval: Evaluator>(worker: &mut SolveObj<Eval>, master: &SolveObj<Eval>) {
+    sync_arc(&mut worker.res_cache, &master.res_cache);
+    sync_arc(&mut worker.eval_cache, &master.eval_cache);
+    sync_arc(&mut worker.evaluator, &master.evaluator);
+    sync_arc(&mut worker.ordering_evaluator, &master.ordering_evaluator);
+    sync_arc(&mut worker.last_cache, &master.last_cache);
+    sync_arc(&mut worker.hint_cache, &master.hint_cache);
+    worker.params.clone_from(&master.params);
+    worker.cache_generation = master.cache_generation;
+    worker.selective = master.selective;
+    worker.hint_generation = master.hint_generation;
+    worker.deadline = master.deadline;
 }
 
 impl<Eval: Evaluator> SolveObj<Eval> {
@@ -155,9 +259,56 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             params,
             cache_generation,
             local_cache_generation: 0,
+            hint_cache: Arc::new(ResCacheTable::new(1, 1 << 20)),
+            selective: None,
+            stop: None,
+            stopped: false,
+            abort_probe: None,
+            hint_generation: 0,
             ordering_searcher,
             deadline: None,
+            pool: None,
         }
+    }
+
+    /// 探索を打ち切るべきなら true を返す
+    #[inline]
+    pub(crate) fn check_stop(&mut self) -> bool {
+        if let Some(stop) = &self.stop
+            && stop.load(Ordering::Relaxed)
+        {
+            self.stopped = true;
+        }
+        if let Some((arg, probe)) = self.abort_probe
+            && probe(arg)
+        {
+            self.stopped = true;
+        }
+        self.stopped
+    }
+
+    /// 並列探索のスレッド num_threads 本のそれぞれで f(スレッド番号, スレッドのコンテキスト) を実行し、
+    /// 結果を番号順に返す。番号 0 は呼び出したスレッドで、この SolveObj をコンテキストとして実行する。
+    /// ほかのスレッドとそのコンテキスト（この SolveObj の clone）は、前の探索のものを使い回す
+    pub(crate) fn run_workers<R: Send>(
+        &mut self,
+        num_threads: usize,
+        f: impl Fn(usize, &mut SolveObj<Eval>) -> R + Sync,
+    ) -> Vec<R> {
+        if num_threads == 1 {
+            return vec![f(0, self)];
+        }
+        let pin = self.params.pin_threads && num_threads == num_cpus::get();
+        let mut pool = match self.pool.take() {
+            Some(mut pool) if pool.len() == num_threads && pool.is_pinned() == pin => {
+                pool.for_each_context(|worker| sync_worker(worker, self));
+                pool
+            }
+            _ => WorkerPool::new((1..num_threads).map(|_| self.clone()).collect(), pin),
+        };
+        let results = pool.run(self, f);
+        self.pool = Some(pool);
+        results
     }
 }
 
@@ -273,6 +424,124 @@ pub fn lookup_table<Eval: Evaluator>(
     make_lookup_result(res_cache, (alpha, beta))
 }
 
+/// 評価値で手を並べ替える局面（空きマスが多い局面）の置換表を引く。
+/// 事前パスでは hint_cache を使う。完全読みでは res_cache を使い、最善手が無ければ hint_cache のものを返す
+pub fn lookup_upper<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (&mut i8, &mut i8),
+) -> CacheLookupResult {
+    if solve_obj.selective.is_some() {
+        return match solve_obj.hint_cache.get(board) {
+            // ほかのパス（マージンが違う）の上下界は使わず、最善手だけを使う
+            Some(cache) if cache.generation != solve_obj.hint_generation => {
+                CacheLookupResult::NoCut(-(BOARD_SIZE as i8), BOARD_SIZE as i8, cache.best.unpack())
+            }
+            cache => make_lookup_result(cache, (alpha, beta)),
+        };
+    }
+    match lookup_table(solve_obj, board, (alpha, beta)) {
+        CacheLookupResult::NoCut(lower, upper, None) => {
+            let hint = solve_obj
+                .hint_cache
+                .get(board)
+                .and_then(|cache| cache.best.unpack());
+            CacheLookupResult::NoCut(lower, upper, hint)
+        }
+        result => result,
+    }
+}
+
+/// 前のパス（事前パス）が求めた局面の値。値が1つに決まっていたときだけ返す
+pub fn hint_value<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, board: Board) -> Option<i8> {
+    let cache = solve_obj.hint_cache.get(board)?;
+    let same_pass = solve_obj.selective.is_some() && cache.generation == solve_obj.hint_generation;
+    (!same_pass && cache.lower == cache.upper).then_some(cache.lower)
+}
+
+/// lookup_upper で引いた局面の結果を書く。range は lookup_upper が返した上下界
+pub fn update_upper<Eval: Evaluator>(
+    solve_obj: &SolveObj<Eval>,
+    board: Board,
+    res: i8,
+    best: Option<Hand>,
+    (alpha, beta): (i8, i8),
+    range: (i8, i8),
+) {
+    // fail-low のときの best は、どの手もカットできなかった中で上界がいちばん高かった手にすぎない。
+    // 次にこの局面を探索するとき最初に試す手としては当てにならないので、残さない
+    let best = if res > alpha { best } else { None };
+    if solve_obj.selective.is_some() {
+        let record = make_record(
+            solve_obj.hint_generation,
+            board,
+            res,
+            best,
+            (alpha, beta),
+            range,
+        );
+        solve_obj.hint_cache.update_generation(record);
+    } else {
+        update_table(
+            &solve_obj.res_cache,
+            solve_obj.cache_generation,
+            board,
+            res,
+            best,
+            (alpha, beta),
+            range,
+        );
+    }
+}
+
+/// 事前パスで、局面の評価値探索の値 estimate（手番側から見た値）が null window (alpha, alpha + 1) から
+/// マージン以上離れていたら、探索せずに返す結果
+pub fn selective_cut<Eval: Evaluator>(
+    solve_obj: &SolveObj<Eval>,
+    estimate: i16,
+    (alpha, beta): (i8, i8),
+) -> Option<i8> {
+    let margin = solve_obj.selective?;
+    if beta as i16 - alpha as i16 != 1 {
+        return None;
+    }
+    let scale = solve_obj.evaluator.score_scale() as i32;
+    let estimate = estimate as i32;
+    if estimate >= beta as i32 * scale + margin {
+        Some(beta)
+    } else if estimate <= alpha as i32 * scale - margin {
+        Some(alpha)
+    } else {
+        None
+    }
+}
+
+/// Enhanced transposition cutoff: 子局面の置換表の上界だけで beta カットできるなら、その結果と手を返す。
+/// 手の並べ替え（評価値探索）より前に呼んで、並べ替えごと省く。
+/// 事前パスでは、完全読みの上界に加えて、同じパスが hint_cache に書いた上界も使う
+pub fn etc_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, board: Board, beta: i8) -> Option<(i8, Hand)> {
+    // 子局面のクラスタは別々の場所にあるので、先に全部読み込み始めてから順に引く
+    let nexts: ArrayVec<(Board, Hand), MAX_NEXT_COUNT> = board.next_iter().collect();
+    for &(next, _) in nexts.iter() {
+        solve_obj.res_cache.prefetch(next);
+    }
+    for (next, pos) in nexts {
+        if let Some(cache) = solve_obj.res_cache.get(next)
+            && -cache.upper >= beta
+        {
+            return Some((-cache.upper, pos));
+        }
+        if solve_obj.selective.is_some()
+            && let Some(cache) = solve_obj.hint_cache.get(next)
+            && cache.generation == solve_obj.hint_generation
+            && -cache.upper >= beta
+        {
+            return Some((-cache.upper, pos));
+        }
+    }
+    None
+}
+
 pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
     let (bits_me, bits_op) = board.stable_partial();
     let lower = 2 * popcnt(bits_me) - BOARD_SIZE as i8;
@@ -286,6 +555,9 @@ pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
     }
 }
 
+/// 手の並べ替えの探索で、最善の手からこれ以上（石）悪い手の値は正確に求めない
+const ORDERING_WINDOW: i32 = 4;
+
 fn calc_max_depth(rem: i8) -> i8 {
     let mut th_depth = 9;
     if rem <= 27 {
@@ -293,7 +565,7 @@ fn calc_max_depth(rem: i8) -> i8 {
     }
     let mut max_depth = 0;
     if rem >= th_depth {
-        max_depth = (rem - 15) / 3;
+        max_depth = (rem - 14) / 3;
         if rem >= 27 {
             max_depth += 1;
         }
@@ -305,11 +577,13 @@ fn calc_max_depth(rem: i8) -> i8 {
 /// move_ordering_impl が返す手の最大数
 pub const MAX_NEXT_COUNT: usize = 32;
 
+/// 手を、よさそうな順に並べて返す。old_best（置換表の最善手）があれば先頭にする。
+/// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）
 pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
-    _old_best: Option<Hand>,
-) -> ArrayVec<(Hand, Board), MAX_NEXT_COUNT> {
+    old_best: Option<Hand>,
+) -> (ArrayVec<(Hand, Board), MAX_NEXT_COUNT>, Option<i16>) {
     // 子局面とその着手可能位置
     let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
     let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
@@ -364,18 +638,28 @@ pub fn move_ordering_impl<Eval: Evaluator>(
                 .eval_children(board, &children, &mut scores[..children.len()]);
         } else {
             // 置換表の状態が変わるので、探索は前の反復で並べた順に行う
+            // 最善の手より ORDERING_WINDOW 石以上悪いと分かれば十分なので、そこで窓を切る
+            // （悪い手は反証が1つ見つかったところで打ち切られる）
+            let mut best = score_max;
             for &i in order.iter() {
-                scores[i as usize] = solve_obj
+                let beta = if best < score_max {
+                    (best as i32 + ORDERING_WINDOW * score_scale as i32).min(score_max as i32) as i16
+                } else {
+                    score_max
+                };
+                let score = solve_obj
                     .ordering_searcher
                     .think(
                         children[i as usize].0,
                         score_min,
-                        score_max,
+                        beta,
                         false,
                         think_depth as i32 * DEPTH_SCALE,
                     )
                     .unwrap()
                     .0;
+                scores[i as usize] = score;
+                best = best.min(score);
             }
         }
         keys.clear();
@@ -393,6 +677,11 @@ pub fn move_ordering_impl<Eval: Evaluator>(
         .iter()
         .map(|&i| (hands[i as usize], children[i as usize].0))
         .collect();
+    if let Some(h) = old_best
+        && let Some(i) = result.iter().position(|&(hand, _)| hand == h)
+    {
+        result[..=i].rotate_right(1);
+    }
     if !keys.is_empty() && solve_obj.params.reduce {
         // 最善の手より評価値が大きく劣る手を探索しない
         let threshold = (keys[0] >> 8) + 16 * score_scale as i32;
@@ -402,7 +691,8 @@ pub fn move_ordering_impl<Eval: Evaluator>(
             .count();
         result.truncate(count);
     }
-    result
+    let estimate = scores[..children.len()].iter().min().map(|&score| -score);
+    (result, estimate)
 }
 
 pub fn solve<Eval: Evaluator>(
@@ -414,7 +704,47 @@ pub fn solve<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
-    simplified_abdada(solve_obj, board, (alpha, beta), passed, depth, num_threads)
+    solve_parallel(solve_obj, board, (alpha, beta), passed, depth, num_threads)
+}
+
+// 完全読みの前に、選択的探索（事前パス）で hint_cache に最善手を入れておく。戻り値は事前パスの統計
+fn selective_pre_passes<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+) -> SolveStat {
+    let mut stat = SolveStat::zero();
+    if popcnt(board.empty()) < solve_obj.params.selective_min_empties {
+        return stat;
+    }
+    for margin in solve_obj.params.selective_margins.clone() {
+        solve_obj.selective = Some(margin as i32 * solve_obj.evaluator.score_scale() as i32);
+        solve_obj.hint_generation = solve_obj.hint_generation.wrapping_add(1);
+        let (_, _, pass_stat) = ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+        stat.merge(pass_stat);
+    }
+    solve_obj.selective = None;
+    stat
+}
+
+fn solve_parallel<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    num_threads: Option<usize>,
+) -> (i8, Option<Hand>, SolveStat) {
+    let pre_stat = selective_pre_passes(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+    let (res, best, mut stat) = match solve_obj.params.parallel_algorithm {
+        ParallelAlgorithm::Abdada => simplified_abdada(solve_obj, board, (alpha, beta), passed, depth, num_threads),
+        ParallelAlgorithm::Ybwc => ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads),
+    };
+    stat.merge(pre_stat);
+    (res, best, stat)
 }
 
 // num_threads: number of searching threads, use number of cpus when None
@@ -424,7 +754,7 @@ pub fn solve_with_move<Eval: Evaluator>(
     _sub_solver: &Arc<SubSolver>,
     num_threads: Option<usize>,
 ) -> Hand {
-    if let Some(best) = simplified_abdada(
+    if let Some(best) = solve_parallel(
         solve_obj,
         board,
         (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
@@ -440,7 +770,7 @@ pub fn solve_with_move<Eval: Evaluator>(
     let mut result = -65;
     for pos in board.mobility() {
         let next = board.play(pos).unwrap();
-        let res = -simplified_abdada(
+        let res = -solve_parallel(
             solve_obj,
             next,
             (-(BOARD_SIZE as i8), -result),

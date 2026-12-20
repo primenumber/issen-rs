@@ -264,6 +264,7 @@ impl Board {
         !(self.player | self.opponent)
     }
 
+    #[cfg_attr(all(target_feature = "avx512f", feature = "wide_avx512"), allow(dead_code))]
     fn mobility_bits_simd(&self) -> u64 {
         let shift1 = Simd::from_array([1, 7, 9, 8]);
         let mask = Simd::from_array([
@@ -291,6 +292,42 @@ impl Board {
         res & self.empty()
     }
 
+    // feature "wide_avx512" 用。8方向を1本の 512 ビットレジスタで計算する。左右のシフトを、方向ごとの回転（vprolvq）1つにまとめる。
+    // 回転で盤の端を越えたビットは、相手の石のマスク（端の行・列を除く）で落ちる
+    #[cfg(all(target_feature = "avx512f", feature = "wide_avx512"))]
+    #[inline]
+    fn mobility_bits_avx512(&self) -> u64 {
+        use std::arch::x86_64::*;
+        unsafe {
+            let rot1 = _mm512_set_epi64(56, 55, 57, 63, 8, 9, 7, 1);
+            let rot2 = _mm512_set_epi64(48, 46, 50, 62, 16, 18, 14, 2);
+            const H: i64 = 0x7e7e7e7e7e7e7e7eu64 as i64;
+            const D: i64 = 0x007e7e7e7e7e7e00u64 as i64;
+            const V: i64 = 0x00ffffffffffff00u64 as i64;
+            let mask = _mm512_set_epi64(V, D, D, H, V, D, D, H);
+            let player = _mm512_set1_epi64(self.player as i64);
+            let masked_op = _mm512_and_si512(_mm512_set1_epi64(self.opponent as i64), mask);
+            let mut flip = _mm512_and_si512(masked_op, _mm512_rolv_epi64(player, rot1));
+            // flip |= masked_op & rol(flip, 1)
+            flip = _mm512_ternarylogic_epi64(flip, masked_op, _mm512_rolv_epi64(flip, rot1), 0xf8);
+            let pre = _mm512_and_si512(masked_op, _mm512_rolv_epi64(masked_op, rot1));
+            flip = _mm512_ternarylogic_epi64(flip, pre, _mm512_rolv_epi64(flip, rot2), 0xf8);
+            flip = _mm512_ternarylogic_epi64(flip, pre, _mm512_rolv_epi64(flip, rot2), 0xf8);
+            let res = _mm512_rolv_epi64(flip, rot1);
+            let res256 = _mm256_or_si256(_mm512_castsi512_si256(res), _mm512_extracti64x4_epi64(res, 1));
+            let res128 = _mm_or_si128(_mm256_castsi256_si128(res256), _mm256_extracti128_si256(res256, 1));
+            let res = _mm_cvtsi128_si64(_mm_or_si128(res128, _mm_unpackhi_epi64(res128, res128))) as u64;
+            res & self.empty()
+        }
+    }
+
+    #[cfg(all(target_feature = "avx512f", feature = "wide_avx512"))]
+    #[inline]
+    pub fn mobility_bits(&self) -> u64 {
+        self.mobility_bits_avx512()
+    }
+
+    #[cfg(not(all(target_feature = "avx512f", feature = "wide_avx512")))]
     #[inline]
     pub fn mobility_bits(&self) -> u64 {
         self.mobility_bits_simd()
