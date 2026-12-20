@@ -37,6 +37,7 @@ cargo run --release -- <subcommand> --help
 cargo run --release -- midgame-match -a default -b legacy -n 200 -t 100   # Midgame search A/B match (200 openings x 2 colors, 100ms/move)
 cargo run --release -- midgame-match -a 'probcut_t = 1.5' -b default      # Override MidgameParams fields (issen_core/src/think.rs)
 cargo run --release -- midgame-stats -n 3000 -d 14                         # Measure ProbCut sigma (shallow vs deep search values)
+cargo run --release -- midgame-spsa -n 8000 -t 40                         # Tune MidgameParams by SPSA (log: spsa.log)
 ```
 
 ## Benchmark result

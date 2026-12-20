@@ -114,6 +114,7 @@ fn make_ordering_searcher<Eval: Evaluator>(
         cache_generation,
         // 完全読みの move ordering は、以前と同じ探索で行う
         params: MidgameParams::legacy(),
+        history: Default::default(),
     }
 }
 

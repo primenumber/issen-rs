@@ -67,17 +67,37 @@ pub struct MidgameParams {
     /// 並列探索で、補助スレッド（番号 1 以上）が反復深化の深さをスレッドごとにずらして飛ばす。
     /// false なら全スレッドが同じ深さを順に探索する
     pub smp_skip_depths: bool,
+    /// 評価値の差で浅く読む量を決める閾値（石数）。子局面の評価値が α よりこれだけ低いと、
+    /// それぞれ 2・3・4 手浅く読む
+    pub reduce_margin1: f32,
+    pub reduce_margin2: f32,
+    pub reduce_margin3: f32,
+    /// 手を並べるとき、置換表の最善手に与える加点（石数）
+    pub tt_move_bonus: f32,
+    /// 手を並べるとき、相手の weighted mobility に掛ける重み（石数）
+    pub ordering_mobility_weight: f32,
+    /// 0 より大きければ history heuristic を使う。手を並べるときの history の重み
+    pub history_weight: f32,
+    /// 0 より大きければ futility pruning を行う。null window の局面で深さ futility_max_depth 以下のとき、
+    /// 子局面の評価値 + この値（石数）× 深さ が α 以下の手は読まない
+    pub futility_margin: f32,
+    pub futility_max_depth: i32,
+    /// 0 でなければ late move pruning を行う。null window の局面で深さ lmp_max_depth 以下のとき、
+    /// (この値 + 深さ) 番目以降の手は読まない
+    pub lmp_count: usize,
+    pub lmp_max_depth: i32,
 }
 
+// 数値は midgame-spsa（8000 反復、1 手 40ms）で調整した値
 impl Default for MidgameParams {
     fn default() -> Self {
         MidgameParams {
             probcut: true,
             probcut_min_depth: 2,
-            probcut_t: 1.0,
-            probcut_sigma_offset: 0.0,
+            probcut_t: 0.887,
+            probcut_sigma_offset: -0.13,
             aspiration: true,
-            aspiration_delta: 3,
+            aspiration_delta: 2,
             use_partial_iteration: true,
             naive_ordering: true,
             lmr_move_count: 3,
@@ -89,6 +109,16 @@ impl Default for MidgameParams {
             iir_min_depth: 0,
             thread_voting: false,
             smp_skip_depths: true,
+            reduce_margin1: 2.94,
+            reduce_margin2: 4.96,
+            reduce_margin3: 8.01,
+            tt_move_bonus: 17.17,
+            ordering_mobility_weight: 1.08,
+            history_weight: 0.0,
+            futility_margin: 0.0,
+            futility_max_depth: 6,
+            lmp_count: 0,
+            lmp_max_depth: 6,
         }
     }
 }
@@ -110,6 +140,14 @@ impl MidgameParams {
             iir_min_depth: 0,
             thread_voting: false,
             smp_skip_depths: true,
+            reduce_margin1: 3.0,
+            reduce_margin2: 5.0,
+            reduce_margin3: 8.0,
+            tt_move_bonus: 16.0,
+            ordering_mobility_weight: 1.0,
+            history_weight: 0.0,
+            futility_margin: 0.0,
+            lmp_count: 0,
             ..Self::default()
         }
     }
@@ -156,6 +194,36 @@ pub fn probcut_sigma(depth: i32, empties: i8) -> f32 {
     SIGMA[index as usize] * factor
 }
 
+/// history heuristic の表。マスごとに、βカットを起こした手は増やし、その前に読んで
+/// カットしなかった手は減らす（Stockfish の history gravity: 値は ±HISTORY_MAX に収まる）
+#[derive(Clone)]
+pub struct History(Box<[i32; 64]>);
+
+const HISTORY_MAX: i32 = 16384;
+
+impl Default for History {
+    fn default() -> Self {
+        History(Box::new([0; 64]))
+    }
+}
+
+impl History {
+    fn get(&self, hand: Hand) -> i32 {
+        match hand {
+            Hand::Play(pos) => self.0[pos],
+            Hand::Pass => 0,
+        }
+    }
+
+    fn update(&mut self, hand: Hand, bonus: i32) {
+        if let Hand::Play(pos) = hand {
+            let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
+            let h = &mut self.0[pos];
+            *h += bonus - *h * bonus.abs() / HISTORY_MAX;
+        }
+    }
+}
+
 pub struct Searcher<Eval: Evaluator> {
     pub evaluator: Arc<Eval>,
     pub cache: Arc<EvalCacheTable>,
@@ -163,6 +231,7 @@ pub struct Searcher<Eval: Evaluator> {
     pub node_count: usize,
     pub cache_generation: u32,
     pub params: MidgameParams,
+    pub history: History,
 }
 
 impl<Eval: Evaluator> Clone for Searcher<Eval> {
@@ -174,6 +243,7 @@ impl<Eval: Evaluator> Clone for Searcher<Eval> {
             node_count: self.node_count.clone(),
             cache_generation: self.cache_generation.clone(),
             params: self.params.clone(),
+            history: self.history.clone(),
         }
     }
 }
@@ -332,18 +402,23 @@ impl<Eval: Evaluator> Searcher<Eval> {
             self.evaluator
                 .eval_children(board, &children, &mut eval_scores[..children.len()]);
         }
+        let scale = self.evaluator.score_scale() as f32;
+        let tt_bonus = -(self.params.tt_move_bonus * scale) as i32;
+        let mobility_weight = self.params.ordering_mobility_weight * scale;
+        let history_weight = self.params.history_weight / 16.0;
         let mut v = ArrayVec::<_, MAX_NEXT_COUNT>::new();
         for ((&(next, next_mobility), &pos), &eval_score) in children.iter().zip(hands.iter()).zip(eval_scores.iter()) {
-            let bonus = if Some(pos) == old_best {
-                -16 * self.evaluator.score_scale()
+            let bonus = if Some(pos) == old_best { tt_bonus } else { 0 };
+            let weighted_mobility = weighted_mobility_from_bits(next_mobility);
+            let history = if history_weight > 0.0 {
+                (self.history.get(pos) as f32 * history_weight) as i32
             } else {
                 0
             };
-            let weighted_mobility = weighted_mobility_from_bits(next_mobility);
             v.push((
                 next,
                 pos,
-                bonus + weighted_mobility as i16 * self.evaluator.score_scale() + eval_score,
+                bonus + (weighted_mobility as f32 * mobility_weight) as i32 + eval_score as i32 - history,
                 eval_score,
             ));
         }
@@ -365,11 +440,30 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     .0;
                 best = Some(pos);
             } else {
-                let reduce = if -eval_score < alpha - 8 * self.evaluator.score_scale() {
+                let depth_plies = depth / DEPTH_SCALE;
+                let null_window = !pv_node;
+                // late move pruning: 浅い局面では、後ろの方の手を読まない
+                if self.params.lmp_count > 0
+                    && null_window
+                    && depth_plies <= self.params.lmp_max_depth
+                    && i >= self.params.lmp_count + depth_plies as usize
+                {
+                    break;
+                }
+                // futility pruning: 評価値が α より十分低い手は読まない
+                if self.params.futility_margin > 0.0 && null_window && depth_plies <= self.params.futility_max_depth {
+                    let futility = -eval_score as i32 + (self.params.futility_margin * scale) as i32 * depth_plies;
+                    if futility <= alpha as i32 {
+                        res = res.max(futility as i16);
+                        continue;
+                    }
+                }
+                let gap = alpha as i32 + eval_score as i32;
+                let reduce = if gap > (self.params.reduce_margin3 * scale) as i32 {
                     4 * DEPTH_SCALE
-                } else if -eval_score < alpha - 5 * self.evaluator.score_scale() {
+                } else if gap > (self.params.reduce_margin2 * scale) as i32 {
                     3 * DEPTH_SCALE
-                } else if -eval_score < alpha - 3 * self.evaluator.score_scale() {
+                } else if gap > (self.params.reduce_margin1 * scale) as i32 {
                     2 * DEPTH_SCALE
                 } else {
                     DEPTH_SCALE
@@ -400,6 +494,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     best = Some(pos);
                 }
                 if res >= beta {
+                    self.update_history(&v[..i], pos, depth);
                     return Some((res, best.unwrap()));
                 }
                 if res > alpha {
@@ -413,6 +508,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
             }
             alpha = alpha.max(res);
             if alpha >= beta {
+                self.update_history(&v[..i], pos, depth);
                 return Some((res, best.unwrap()));
             }
         }
@@ -432,6 +528,19 @@ impl<Eval: Evaluator> Searcher<Eval> {
             }
         }
         Some((res, best.unwrap()))
+    }
+
+    // βカットを起こした手の history を増やし、その前に読んだ手の history を減らす
+    fn update_history(&mut self, searched: &[(Board, Hand, i32, i16)], cut_move: Hand, depth: i32) {
+        if self.params.history_weight <= 0.0 {
+            return;
+        }
+        let d = depth / DEPTH_SCALE;
+        let bonus = (d * d * 32).min(4096);
+        self.history.update(cut_move, bonus);
+        for &(_, hand, _, _) in searched {
+            self.history.update(hand, -bonus);
+        }
     }
 
     // ProbCut: 浅い探索の値から、この局面の値が窓の外になると予想できるなら、その境界値を返す

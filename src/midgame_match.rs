@@ -16,14 +16,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-fn new_searcher(evaluator: &Arc<PatternLinearEvaluator>, params: MidgameParams) -> Searcher<PatternLinearEvaluator> {
+// `buckets` × 1024 エントリの置換表を持つ探索器
+fn new_searcher(
+    evaluator: &Arc<PatternLinearEvaluator>,
+    params: MidgameParams,
+    buckets: usize,
+) -> Searcher<PatternLinearEvaluator> {
     Searcher {
         evaluator: evaluator.clone(),
-        cache: Arc::new(EvalCacheTable::new(1024, 1024)),
+        cache: Arc::new(EvalCacheTable::new(buckets, 1024)),
         timer: None,
         node_count: 0,
         cache_generation: 0,
         params,
+        history: Default::default(),
     }
 }
 
@@ -43,7 +49,7 @@ fn gen_midgame_position<R: Rng>(
     min_empties: i8,
     max_empties: i8,
 ) -> Option<Board> {
-    let mut searcher = new_searcher(evaluator, MidgameParams::legacy());
+    let mut searcher = new_searcher(evaluator, MidgameParams::legacy(), 64);
     let target = rng.random_range(min_empties..=max_empties);
     let random_plies = rng.random_range(4..=10);
     let mut board = Board::initial_state();
@@ -84,7 +90,7 @@ pub fn midgame_stats(matches: &ArgMatches) {
         .filter_map(|i| {
             let mut rng = SmallRng::seed_from_u64(i as u64 + 12345);
             let board = gen_midgame_position(&evaluator, &mut rng, 24, 50)?;
-            let mut searcher = new_searcher(&evaluator, MidgameParams::legacy());
+            let mut searcher = new_searcher(&evaluator, MidgameParams::legacy(), 64);
             let mut values = vec![evaluator.eval(board)];
             for d in 1..=max_depth {
                 let (v, _) = searcher.think(
@@ -139,7 +145,7 @@ pub fn midgame_stats(matches: &ArgMatches) {
 struct Player {
     searcher: Searcher<PatternLinearEvaluator>,
     // 勝敗読みに使う完全読みソルバー（置換表を対局の間で使い回す）
-    solve_obj: SolveObj<PatternLinearEvaluator>,
+    solve_obj: Option<SolveObj<PatternLinearEvaluator>>,
     depth_sum: usize,
     node_sum: usize,
     moves: usize,
@@ -151,9 +157,9 @@ struct Player {
     wld_any_solved: usize,
 }
 
-struct GameResult {
+pub(crate) struct GameResult {
     // A から見た石差
-    a_score: i8,
+    pub(crate) a_score: i8,
     a_depth: usize,
     a_nodes: usize,
     a_moves: usize,
@@ -166,19 +172,19 @@ struct GameResult {
 
 /// 対局させる側の設定
 #[derive(Clone, Debug)]
-struct PlayerConfig {
-    params: MidgameParams,
+pub(crate) struct PlayerConfig {
+    pub(crate) params: MidgameParams,
     // 探索スレッド数
-    threads: usize,
+    pub(crate) threads: usize,
     // 1 手の持ち時間（ミリ秒）
-    time_ms: u128,
+    pub(crate) time_ms: u128,
     // 0 でなければ、空きマスがこの数以下の局面で、中盤探索の手を勝敗読みで確かめる
-    wld_empties: i8,
+    pub(crate) wld_empties: i8,
     // 勝敗読みをするとき、中盤探索に使う時間の割合
-    wld_ratio: f64,
+    pub(crate) wld_ratio: f64,
 }
 
-fn play_game(
+pub(crate) fn play_game(
     evaluator: &Arc<PatternLinearEvaluator>,
     opening: Board,
     a_is_first: bool,
@@ -186,14 +192,17 @@ fn play_game(
     endgame_empties: i8,
 ) -> GameResult {
     let mut players = configs.clone().map(|config| Player {
-        searcher: new_searcher(evaluator, config.params),
-        solve_obj: SolveObj::new(
-            Arc::new(ResCacheTable::new(256, 4096)),
-            Arc::new(EvalCacheTable::new(64, 4096)),
-            evaluator.clone(),
-            SearchParams::default(),
-            0,
-        ),
+        // 置換表はスレッド数に合わせて大きくする（対局ごとに確保するので、必要以上に大きくしない）
+        searcher: new_searcher(evaluator, config.params, 256 * config.threads.min(4)),
+        solve_obj: (config.wld_empties > 0).then(|| {
+            SolveObj::new(
+                Arc::new(ResCacheTable::new(256, 4096)),
+                Arc::new(EvalCacheTable::new(64, 4096)),
+                evaluator.clone(),
+                SearchParams::default(),
+                0,
+            )
+        }),
         depth_sum: 0,
         node_sum: 0,
         moves: 0,
@@ -261,16 +270,10 @@ fn play_game(
             false,
             configs[turn].threads,
         );
-        let hand = if use_wld {
-            player.solve_obj.cache_generation += 1;
+        let hand = if let Some(solve_obj) = player.solve_obj.as_mut().filter(|_| use_wld) {
+            solve_obj.cache_generation += 1;
             let deadline = start + std::time::Duration::from_millis(time_ms as u64);
-            let (verified, solved) = verify_move_with_wld(
-                &mut player.solve_obj,
-                board,
-                hand,
-                deadline,
-                Some(config.threads),
-            );
+            let (verified, solved) = verify_move_with_wld(solve_obj, board, hand, deadline, Some(config.threads));
             player.wld_moves += 1;
             player.wld_solved += solved;
             if solved > 0 {
@@ -315,10 +318,16 @@ fn play_game(
 }
 
 // 序盤のランダムな局面のうち、評価値が互角に近いもの
-fn gen_openings(evaluator: &Arc<PatternLinearEvaluator>, count: usize, plies: usize, seed: u64) -> Vec<Board> {
+pub(crate) fn gen_openings(
+    evaluator: &Arc<PatternLinearEvaluator>,
+    count: usize,
+    plies: usize,
+    seed: u64,
+) -> Vec<Board> {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut openings = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut searcher = new_searcher(evaluator, MidgameParams::legacy(), 64);
     while openings.len() < count {
         let mut board = Board::initial_state();
         let mut ok = true;
@@ -334,7 +343,7 @@ fn gen_openings(evaluator: &Arc<PatternLinearEvaluator>, count: usize, plies: us
         if !ok || board.is_gameover() || !seen.insert(board.normalize().0) {
             continue;
         }
-        let mut searcher = new_searcher(evaluator, MidgameParams::legacy());
+        searcher.cache_generation += 1;
         let (v, _) = searcher
             .think(
                 board,
@@ -483,6 +492,6 @@ pub fn midgame_match(matches: &ArgMatches) {
     }
 }
 
-fn num_cpus() -> usize {
+pub(crate) fn num_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }

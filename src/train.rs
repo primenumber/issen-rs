@@ -377,6 +377,7 @@ pub fn eval_stats(matches: &ArgMatches) -> Option<()> {
                 node_count: 0,
                 cache_generation: 0,
                 params: MidgameParams::legacy(),
+                history: Default::default(),
             };
             for depth in 1..=depth_max {
                 if let Some((evaluated, _)) = searcher.think(

@@ -2,6 +2,7 @@
 mod book;
 mod compression;
 mod midgame_match;
+mod spsa;
 mod play;
 mod record;
 mod remote;
@@ -12,6 +13,7 @@ mod train;
 use crate::book::*;
 use crate::compression::*;
 use crate::midgame_match::*;
+use crate::spsa::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::serializer::*;
@@ -527,6 +529,51 @@ fn main() {
                         .default_value("table-220710"),
                 ),
         )
+        .subcommand(
+            Command::new("midgame-spsa")
+                .about("Tune MidgameParams by SPSA")
+                .arg(
+                    Arg::new("iterations")
+                        .short('n')
+                        .default_value("8000")
+                        .value_parser(value_parser!(usize))
+                        .help("Number of iterations (each plays a game pair)"),
+                )
+                .arg(
+                    Arg::new("time")
+                        .short('t')
+                        .default_value("40")
+                        .value_parser(value_parser!(u128))
+                        .help("Time per move in milliseconds"),
+                )
+                .arg(
+                    Arg::new("r-end")
+                        .long("r-end")
+                        .default_value("0.004")
+                        .value_parser(value_parser!(f64))
+                        .help("Learning rate at the end (a_end = r_end * c_end^2)"),
+                )
+                .arg(
+                    Arg::new("start")
+                        .long("start")
+                        .default_value("default")
+                        .help("Initial MidgameParams ('default' or TOML like midgame-match -a)"),
+                )
+                .arg(
+                    Arg::new("seed")
+                        .short('s')
+                        .default_value("1")
+                        .value_parser(value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("threads")
+                        .short('j')
+                        .value_parser(value_parser!(usize))
+                        .help("Number of games played in parallel (default: logical CPUs)"),
+                )
+                .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
+                .arg(Arg::new("table").long("table").default_value("table-220710")),
+        )
         .subcommand(Command::new("codingame").about("Codingame player"))
         .subcommand(Command::new("worker").about("worker mode"))
         .subcommand(Command::new("query").about("query mode"))
@@ -588,6 +635,9 @@ fn main() {
         }
         Some(("midgame-match", matches)) => {
             midgame_match(matches);
+        }
+        Some(("midgame-spsa", matches)) => {
+            midgame_spsa(matches);
         }
         Some(("codingame", matches)) => {
             codingame(matches).unwrap();

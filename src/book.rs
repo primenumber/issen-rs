@@ -192,6 +192,7 @@ fn search<Eval: Evaluator>(
             node_count: 0,
             cache_generation: solve_obj.cache_generation,
             params: MidgameParams::default(),
+            history: Default::default(),
         };
         let (_score, hand, _depth, _node_count) = think_parallel(
             &searcher,
