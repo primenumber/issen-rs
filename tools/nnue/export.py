@@ -13,7 +13,7 @@
 - weights.bin: 重み（リトルエンディアン）。順に
   - 埋め込み表: 行ごとに i8 × row_width（アキュムレータ front 個、線形の項 buckets 個、残りは 0）
   - アキュムレータのバイアス: i16 × front
-  - バケットごとに: W1 (i16, hidden1 × (front + 3)), b1 (i32 × hidden1),
+  - バケットごとに: W1 (i16, hidden1 × (front + extras)), b1 (i32 × hidden1),
     W2 (i16, hidden2 × hidden1), b2 (i32 × hidden2), W3 (i16 × hidden2), b3 (i32)
 
 整数化（QA = 256、QW は層ごとに 2^shift）:
@@ -100,45 +100,53 @@ def main():
     patterns = PATTERN_SETS[cfg["patterns"]]
     row_width = (F + B + 31) // 32 * 32
 
-    if cfg["arch"] == "acc":
-        tables, inst = fold(patterns, sd["emb.weight"])
-        groups = [len(inst)]
-    else:
-        # 対称変換ごとにアキュムレータを分けるので、対称形の表はまとめられない。
-        # 代わりに、小さいパターン2つを1つの表にまとめる（同じアキュムレータに足す行どうしなので、
-        # 2つのインデックスの組で引く表に和を入れておけば、引く行が1つ減る）
-        offsets, total = table_offsets(patterns)
-        bounds = offsets + [total]
-        parts = [([mask_cells], sd["emb.weight"][bounds[j]:bounds[j + 1]])
-                 for j, mask_cells in enumerate(pattern_cells(mask) for mask in patterns)]
-        while len(parts) >= 2:
-            parts.sort(key=lambda part: len(part[1]))
-            (cells_a, table_a), (cells_b, table_b) = parts[0], parts[1]
-            if len(table_a) * len(table_b) > 3 ** args.merge:
-                break
-            # インデックスは a の分が下の桁
-            merged = (table_a[None, :, :] + table_b[:, None, :]).reshape(len(table_a) * len(table_b), -1)
-            parts = [(cells_a + cells_b, merged)] + parts[2:]
-        tables = [table for _, table in parts]
-        views = cfg.get("views", 8)
-        inst = [([op[sq] for cells in cell_groups for sq in cells], j)
-                for op in sym_ops()[:views] for j, (cell_groups, _) in enumerate(parts)]
-        groups = [len(parts)] * views
-    bias_q = np.round(sd["acc_bias"] * QA).astype(np.int64)
-    rows = []
-    starts = []
+    # 表を石数で分けたモデルは、表ごとに同じ手順で行を作って並べる
+    stages = cfg.get("stages", 1)
+    emb_rows = len(sd["emb.weight"]) // stages
+    blocks = []
     clipped = 0
-    for table in tables:
-        q = np.zeros((len(table), row_width), dtype=np.int64)
-        front = np.round(table[:, :F] * ROW_Q)
-        psqt = np.round(table[:, F:] * OUT_SCALE * PSQT_Q)
-        clipped += int((np.abs(front) > 127).sum()) + int((np.abs(psqt) > 127).sum())
-        q[:, :F] = np.clip(front, -127, 127)
-        q[:, F:F + B] = np.clip(psqt, -127, 127)
-        starts.append(sum(len(r) for r in rows))
-        rows.append(q)
-    rows = np.concatenate(rows)
-    print(f"instances {len(inst)}, tables {len(tables)}, rows {len(rows)}, row width {row_width}, "
+    for stage in range(stages):
+        emb = sd["emb.weight"][stage * emb_rows:(stage + 1) * emb_rows]
+        if cfg["arch"] == "acc":
+            tables, inst = fold(patterns, emb)
+            groups = [len(inst)]
+        else:
+            # 対称変換ごとにアキュムレータを分けるので、対称形の表はまとめられない。
+            # 代わりに、小さいパターン2つを1つの表にまとめる（同じアキュムレータに足す行どうしなので、
+            # 2つのインデックスの組で引く表に和を入れておけば、引く行が1つ減る）
+            offsets, total = table_offsets(patterns)
+            bounds = offsets + [total]
+            parts = [([mask_cells], emb[bounds[j]:bounds[j + 1]])
+                     for j, mask_cells in enumerate(pattern_cells(mask) for mask in patterns)]
+            while len(parts) >= 2:
+                parts.sort(key=lambda part: len(part[1]))
+                (cells_a, table_a), (cells_b, table_b) = parts[0], parts[1]
+                if len(table_a) * len(table_b) > 3 ** args.merge:
+                    break
+                # インデックスは a の分が下の桁
+                merged = (table_a[None, :, :] + table_b[:, None, :]).reshape(len(table_a) * len(table_b), -1)
+                parts = [(cells_a + cells_b, merged)] + parts[2:]
+            tables = [table for _, table in parts]
+            views = cfg.get("views", 8)
+            inst = [([op[sq] for cells in cell_groups for sq in cells], j)
+                    for op in sym_ops()[:views] for j, (cell_groups, _) in enumerate(parts)]
+            groups = [len(parts)] * views
+        bias_q = np.round(sd["acc_bias"] * QA).astype(np.int64)
+        rows = []
+        starts = []
+        for table in tables:
+            q = np.zeros((len(table), row_width), dtype=np.int64)
+            front = np.round(table[:, :F] * ROW_Q)
+            psqt = np.round(table[:, F:] * OUT_SCALE * PSQT_Q)
+            clipped += int((np.abs(front) > 127).sum()) + int((np.abs(psqt) > 127).sum())
+            q[:, :F] = np.clip(front, -127, 127)
+            q[:, F:F + B] = np.clip(psqt, -127, 127)
+            starts.append(sum(len(r) for r in rows))
+            rows.append(q)
+        blocks.append(np.concatenate(rows))
+    stage_rows = len(blocks[0])
+    rows = np.concatenate(blocks)
+    print(f"instances {len(inst)}, tables {len(tables)}, stages {stages}, rows {len(rows)}, row width {row_width}, "
           f"{rows.nbytes // 8 / 2 ** 20:.1f} MiB; entries clipped to i8: {clipped}")
 
     def qw(w, scale):
@@ -156,7 +164,9 @@ def main():
     b3 = np.round(sd["l3.b"][:, 0] * OUT_SCALE * QA * q3).astype(np.int64)
     # 和が i32 に収まることを確かめる。入力の最大は、アキュムレータが QA × グループ数、
     # 石数が 28 × 8、着手可能数が 33 × 16（多めに見積もる）、全結合層の出力が QA
-    x1 = np.array([QA * len(groups)] * F + [28 * 8, 33 * 16, 33 * 16])
+    parity = cfg.get("parity", False)
+    pass_flip = cfg.get("pass_flip", False)
+    x1 = np.array([QA * len(groups)] * F + [28 * 8, 33 * 16, 33 * 16] + [QA] * parity)
     bound = max(
         (np.abs(w1) * x1).sum(2).max() + np.abs(b1).max(),
         np.abs(w2).sum(2).max() * QA + np.abs(b2).max(),
@@ -175,7 +185,10 @@ def main():
             "row_width": row_width,
             "weight_shifts": args.shifts,
             "activation": cfg["act"],
-            "rows": len(rows),
+            "rows": stage_rows,
+            "stages": stages,
+            "extras": 3 + int(parity),
+            "pass_flip": pass_flip,
             "groups": groups,
             "patterns": [f"{p:016x}" for p in patterns],
             "instances": [{"cells": cells, "offset": starts[t]} for cells, t in inst],
@@ -194,7 +207,7 @@ def main():
     if not args.check:
         return
     dev = "cuda"
-    data = load(args.check, dev)
+    data = load(args.check, dev, pass_flip=pass_flip)
     t = lambda a: torch.from_numpy(a).to(dev)
     rows_t, bias_t = t(rows), t(bias_q)
     w1_t, b1_t, w2_t, b2_t, w3_t, b3_t = t(w1), t(b1), t(w2), t(b2), t(w3), t(b3)
@@ -211,9 +224,9 @@ def main():
         sl = slice(i, i + 65536)
         p, o = data["p"][sl], data["o"][sl]
         cells = (((p.unsqueeze(1) >> bits) & 1) + 2 * ((o.unsqueeze(1) >> bits) & 1)).double()
-        idx = (cells @ mat).long() + off
-        e = rows_t[idx]
         stones = data["st"][sl].long()
+        idx = (cells @ mat).long() + off + (stone_bucket(stones, stages) * stage_rows).unsqueeze(1)
+        e = rows_t[idx]
         bucket = stone_bucket(stones, B)
         x = torch.zeros(len(p), F, dtype=torch.int64, device=dev)
         start = 0
@@ -222,7 +235,10 @@ def main():
             x += (c * c) >> 8 if screlu else c
             start += g
         acc = e.sum(1)
-        extra = torch.stack([(stones - 36) * 8, data["pm"][sl].long() * 16, data["om"][sl].long() * 16], 1)
+        extra = [(stones - 36) * 8, data["pm"][sl].long() * 16, data["om"][sl].long() * 16]
+        if parity:
+            extra.append((stones & 1) * QA)
+        extra = torch.stack(extra, 1)
         h = torch.cat([x, extra], 1)
         h = torch.clamp(((w1_t[bucket] * h.unsqueeze(1)).sum(2) + b1_t[bucket] + q1 // 2) >> s1, 0, QA)
         h = torch.clamp(((w2_t[bucket] * h.unsqueeze(1)).sum(2) + b2_t[bucket] + q2 // 2) >> s2, 0, QA)
