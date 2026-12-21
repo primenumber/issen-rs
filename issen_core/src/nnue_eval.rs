@@ -38,6 +38,8 @@ const PSQT_SCALE: i32 = 16;
 const STONES_OFFSET: i32 = 36;
 const STONES_SCALE: i32 = 8;
 const MOBILITY_SCALE: i32 = 16;
+/// 全結合層に足す入力の数の上限（石数、両者の着手可能数、石数の偶奇）
+const MAX_EXTRAS: usize = 4;
 /// 全結合層の幅の上限（i32x16 の本数）
 const MAX_HIDDEN_VECS: usize = 2;
 /// 対称形のインデックスを入れる u16x16 の本数の上限
@@ -47,6 +49,14 @@ const MAX_INDEX_VECS: usize = 6;
 struct NnueInstance {
     cells: Vec<usize>,
     offset: usize,
+}
+
+fn default_stages() -> usize {
+    1
+}
+
+fn default_extras() -> usize {
+    3
 }
 
 #[derive(Deserialize)]
@@ -60,7 +70,17 @@ struct NnueConfig {
     weight_shifts: [i32; 3],
     // "crelu": [0, QA] に切る。"screlu": 切った値を2乗する
     activation: String,
+    // 表1枚の行数
     rows: usize,
+    // 表を石数で分けた枚数（12〜60 石を等分。行は 1枚目の全部、2枚目の全部…の順）
+    #[serde(default = "default_stages")]
+    stages: usize,
+    // 全結合層に足す入力の数。3: 石数と両者の着手可能数。4: それに石数の偶奇（奇数なら 1.0）
+    #[serde(default = "default_extras")]
+    extras: usize,
+    // 手番側だけ打てない局面は、パスしたあとの局面を評価して符号を反転する
+    #[serde(default)]
+    pass_flip: bool,
     // アキュムレータごとの対称形の数（instances はこの順に並んでいる）
     groups: Vec<usize>,
     instances: Vec<NnueInstance>,
@@ -73,7 +93,8 @@ struct NnueConfig {
 struct Layers {
     w1: Vec<i16x32>,
     // 石数・着手可能数への重み（出力の幅の分の i32x16 が3組）
-    w1_extra: [[i32x16; MAX_HIDDEN_VECS]; 3],
+    // 無い入力の分は 0
+    w1_extra: [[i32x16; MAX_HIDDEN_VECS]; MAX_EXTRAS],
     b1: [i32x16; MAX_HIDDEN_VECS],
     w2: Vec<i16x32>,
     b2: [i32x16; MAX_HIDDEN_VECS],
@@ -281,6 +302,10 @@ struct NnueImpl<const N: usize, const R: usize> {
     // 全グループの対称形の数が同じならその数、違えば 0
     group_len: usize,
     rows: RowTable,
+    // 表の枚数と、1枚の行数（詰め物の行を含む）
+    stages: usize,
+    stage_rows: u32,
+    pass_flip: bool,
     bias: [i16x32; R],
     front: usize,
     buckets: usize,
@@ -299,18 +324,20 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
         let hidden_vecs = hidden.map(|h| h.div_ceil(16));
         assert!(hidden_vecs.iter().all(|&v| v <= MAX_HIDDEN_VECS));
         let mut reader = Reader(BufReader::new(File::open(path.join("weights.bin")).ok()?));
-        let mut raw_rows = vec![0u8; config.rows * config.row_width];
+        assert!(config.stages >= 1);
+        let mut raw_rows = vec![0u8; config.stages * config.rows * config.row_width];
         reader.0.read_exact(&mut raw_rows).ok()?;
-        let mut rows: Vec<i8x32> = raw_rows
-            .chunks_exact(32)
-            .map(|c| u8x32::from_slice(c).cast::<i8>())
-            .collect();
-        // 詰め物の対称形が指す行
-        rows.extend(std::iter::repeat_n(i8x32::splat(0), R));
+        let mut rows: Vec<i8x32> = Vec::with_capacity(config.stages * (config.rows + 1) * R);
+        for stage in raw_rows.chunks_exact(config.rows * config.row_width) {
+            rows.extend(stage.chunks_exact(32).map(|c| u8x32::from_slice(c).cast::<i8>()));
+            // 詰め物の対称形が指す行（表ごとに、最後に置く）
+            rows.extend(std::iter::repeat_n(i8x32::splat(0), R));
+        }
         let mut bias_values = reader.i16s(config.front)?;
         bias_values.resize(32 * R, 0);
         let bias = std::array::from_fn(|i| i16x32::from_slice(&bias_values[32 * i..]));
-        let inputs = config.front + 3;
+        assert!((3..=MAX_EXTRAS).contains(&config.extras));
+        let inputs = config.front + config.extras;
         let mut layers = Vec::new();
         for _ in 0..config.buckets {
             let raw_w1 = reader.i16s(hidden[0] * inputs)?;
@@ -324,7 +351,7 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
             );
             let w1_extra = std::array::from_fn(|k| {
                 let column: Vec<i32> = (0..hidden[0])
-                    .map(|o| raw_w1[o * inputs + config.front + k] as i32)
+                    .map(|o| if k < config.extras { raw_w1[o * inputs + config.front + k] as i32 } else { 0 })
                     .collect();
                 pad_vecs(&column)
             });
@@ -390,6 +417,9 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
             bias,
             front: config.front,
             buckets: config.buckets,
+            stages: config.stages,
+            stage_rows: config.rows as u32 + 1,
+            pass_flip: config.pass_flip,
             hidden_vecs,
             weight_shifts: config.weight_shifts,
             screlu: match config.activation.as_str() {
@@ -455,6 +485,10 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
     // vidx: board の feature_indices。smooth_val を通す前の値（1/256 石単位）を返す
     #[inline]
     fn eval_from_indices(&self, board: Board, mobility: u64, vidx: [u16x16; N]) -> i32 {
+        let stones = popcnt(board.player | board.opponent) as i32;
+        // 石数で選んだ表の先頭の行
+        let stage = (((stones - 12).max(0) as usize) * self.stages / 49).min(self.stages - 1);
+        let stage_start = u32x16::splat(stage as u32 * self.stage_rows);
         // 行の位置（表の先頭からのバイト数）をまとめて求めておく
         let mut indices = [0u32; 16 * MAX_INDEX_VECS];
         for ((idx, offsets), rows) in vidx
@@ -462,7 +496,8 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
             .zip(self.offsets.as_chunks::<16>().0.iter())
             .zip(indices.as_chunks_mut::<16>().0.iter_mut())
         {
-            *rows = ((idx.cast::<u32>() + u32x16::from_array(*offsets)) * u32x16::splat(32 * R as u32)).to_array();
+            *rows = ((idx.cast::<u32>() + u32x16::from_array(*offsets) + stage_start) * u32x16::splat(32 * R as u32))
+                .to_array();
         }
         // グループの大きさが決まっているものは、その大きさで展開したループを使う
         let (clipped, raw) = match self.group_len {
@@ -471,7 +506,6 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
             46 => self.accumulate::<46>(&indices),
             _ => self.accumulate_any(&indices),
         };
-        let stones = popcnt(board.player | board.opponent) as i32;
         let bucket = (((stones - 12).max(0) as usize) * self.buckets / 49).min(self.buckets - 1);
         let layers = unsafe { self.layers.get_unchecked(bucket) };
         // 石数・着手可能数の分は、アキュムレータを待たずに先に足しておく
@@ -479,6 +513,7 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
             (stones - STONES_OFFSET) * STONES_SCALE,
             popcnt(mobility) as i32 * MOBILITY_SCALE,
             popcnt(board.pass_unchecked().mobility_bits()) as i32 * MOBILITY_SCALE,
+            (stones & 1) * QA,
         ];
         let mut sum1 = layers.b1;
         for (w, &x) in layers.w1_extra.iter().zip(extra.iter()) {
@@ -515,8 +550,26 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
 
     #[inline]
     fn eval_impl(&self, board: Board, mobility: u64) -> i16 {
+        if self.pass_flip && mobility == 0 {
+            if let Some(score) = self.eval_passed(board) {
+                return score;
+            }
+        }
         let vidx = self.vectorizer.feature_indices(board);
         smooth_val(self.eval_from_indices(board, mobility, vidx))
+    }
+
+    // 手番側が打てない局面 board の、パスしたあとの局面から見た評価値の符号を反転したもの。
+    // 相手も打てなければ None
+    #[cold]
+    fn eval_passed(&self, board: Board) -> Option<i16> {
+        let passed = board.pass_unchecked();
+        let mobility = passed.mobility_bits();
+        if mobility == 0 {
+            return None;
+        }
+        let vidx = self.vectorizer.feature_indices(passed);
+        Some(-smooth_val(self.eval_from_indices(passed, mobility, vidx)))
     }
 
     #[inline]
@@ -524,6 +577,12 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
         let base = self.vectorizer.feature_indices(board.pass_unchecked());
         for (score, &(child, mobility)) in scores.iter_mut().zip(children.iter()) {
             debug_assert_eq!(mobility, child.mobility_bits());
+            if self.pass_flip && mobility == 0 {
+                if let Some(passed) = self.eval_passed(child) {
+                    *score = passed;
+                    continue;
+                }
+            }
             let vidx = self.vectorizer.child_indices(&base, board, child);
             *score = smooth_val(self.eval_from_indices(child, mobility, vidx));
         }
