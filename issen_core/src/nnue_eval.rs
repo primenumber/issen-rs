@@ -501,7 +501,10 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
                 h1.map(|h| unsafe { std::mem::transmute::<i16x16, [i32; 8]>(h.cast::<i16>()) });
             let pairs2 = &pairs2.as_flattened()[..8 * self.hidden_vecs[0]];
             let h2 = if self.hidden_vecs[1] == 1 {
-                [dense::<1>(&layers.w2, [layers.b2[0]], pairs2, shifts[1])[0], i32x16::splat(0)]
+                [
+                    dense::<1>(&layers.w2, [layers.b2[0]], pairs2, shifts[1])[0],
+                    i32x16::splat(0),
+                ]
             } else {
                 dense::<MAX_HIDDEN_VECS>(&layers.w2, layers.b2, pairs2, shifts[1])
             };

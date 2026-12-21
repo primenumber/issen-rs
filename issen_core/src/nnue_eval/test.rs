@@ -220,7 +220,10 @@ fn check(name: &str, front: usize, hidden: [usize; 2], buckets: usize, groups: V
         let board = random_board(&mut rng);
         let expected = net.reference_eval(board);
         assert_eq!(evaluator.eval(board), expected);
-        assert_eq!(evaluator.eval_with_mobility(board, board.mobility_bits()), expected);
+        assert_eq!(
+            evaluator.eval_with_mobility(board, board.mobility_bits()),
+            expected
+        );
         let children: Vec<(Board, u64)> = board
             .next_iter()
             .map(|(next, _)| (next, next.mobility_bits()))

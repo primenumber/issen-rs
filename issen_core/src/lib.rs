@@ -1,5 +1,6 @@
 #![feature(portable_simd)]
 #![cfg_attr(test, feature(test))]
+pub mod any_eval;
 pub mod bits;
 pub mod board;
 pub mod endgame;
