@@ -8,7 +8,7 @@
 // 最終的な値は、真偽は θ > 0.5、整数は四捨五入で決める。
 use crate::midgame_match::*;
 use clap::ArgMatches;
-use issen_core::pattern_eval::*;
+use issen_core::any_eval::*;
 use issen_core::think::*;
 use rand::prelude::*;
 use std::fmt::Write as _;
@@ -287,8 +287,9 @@ pub fn midgame_spsa(matches: &ArgMatches) {
     let table = matches.get_one::<String>("table").unwrap();
     let start_params = MidgameParams::parse(matches.get_one::<String>("start").unwrap()).unwrap();
 
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new(table)).unwrap());
     let openings = gen_openings(&evaluator, 2000, 8, seed);
+    let evaluators = [evaluator.clone(), evaluator.clone()];
     let n = SPECS.len();
     let theta: Vec<f64> = SPECS
         .iter()
@@ -325,7 +326,7 @@ pub fn midgame_spsa(matches: &ArgMatches) {
         for w in 0..workers {
             let state = &state;
             let log = &log;
-            let evaluator = &evaluator;
+            let evaluators = &evaluators;
             let openings = &openings;
             let a = &a;
             let c = &c;
@@ -363,8 +364,8 @@ pub fn midgame_spsa(matches: &ArgMatches) {
                         0 => 0.5,
                         _ => 0.0,
                     };
-                    let r1 = play_game(evaluator, opening, true, &configs, 16);
-                    let r2 = play_game(evaluator, opening, false, &configs, 16);
+                    let r1 = play_game(evaluators, opening, true, &configs, 16);
+                    let r2 = play_game(evaluators, opening, false, &configs, 16);
                     // θ+ の勝ち点 - θ- の勝ち点（-2〜2）
                     let plus_points = points(r1.a_score) + points(r2.a_score);
                     let result = plus_points - (2.0 - plus_points);
