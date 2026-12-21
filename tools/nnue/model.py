@@ -120,6 +120,10 @@ class NNUE(nn.Module):
         self.act = cfg.get("act", "crelu")
         self.views = cfg.get("views", 8)
         self.mob = cfg.get("mob", True)
+        # 石数の偶奇を全結合層の入力に足す
+        self.parity = cfg.get("parity", False)
+        # 埋め込み表を石数で分ける数（表を stages 枚持つ）
+        self.stages = cfg.get("stages", 1)
         assert self.views == 8 or self.arch == "view"
         offsets, total = table_offsets(patterns)
         inst = instances(patterns, self.views)
@@ -133,14 +137,14 @@ class NNUE(nn.Module):
         self.register_buffer("off", off)
         self.total = total
         width = self.F + (self.buckets if self.psqt else 0)
-        self.emb = nn.Embedding(total, width)
+        self.emb = nn.Embedding(total * self.stages, width)
         nn.init.normal_(self.emb.weight, mean=0.0, std=0.05)
         if self.psqt:
             with torch.no_grad():
                 self.emb.weight[:, self.F:] = 0
         self.acc_bias = nn.Parameter(torch.full((self.F,), 0.5))
         h1, h2 = cfg["hidden"]
-        self.l1 = BucketLinear(self.buckets, self.F + 3, h1)
+        self.l1 = BucketLinear(self.buckets, self.F + 3 + int(self.parity), h1)
         self.l2 = BucketLinear(self.buckets, h1, h2)
         self.l3 = BucketLinear(self.buckets, h2, 1)
 
@@ -154,6 +158,8 @@ class NNUE(nn.Module):
         """cells: (B, 64)、値は 0（空き）・1（手番側）・2（相手）。戻り値は石差"""
         B = cells.shape[0]
         idx = (cells @ self.mat).long() + self.off
+        if self.stages > 1:
+            idx = idx + (stone_bucket(stones, self.stages) * self.total).unsqueeze(1)
         e = self.emb(idx)
         bucket = stone_bucket(stones, self.buckets)
         front = e[:, :, :self.F]
@@ -164,7 +170,10 @@ class NNUE(nn.Module):
             x = self.activate(views).sum(1)
         if not self.mob:
             p_mob = o_mob = torch.zeros_like(stones)
-        extra = torch.stack([(stones - 36) / 32, p_mob / 16, o_mob / 16], 1)
+        extra = [(stones - 36) / 32, p_mob / 16, o_mob / 16]
+        if self.parity:
+            extra.append(torch.remainder(stones, 2))
+        extra = torch.stack(extra, 1)
         h = torch.cat([x, extra], 1)
         h = torch.clamp(self.l1(h, bucket), 0.0, 1.0)
         h = torch.clamp(self.l2(h, bucket), 0.0, 1.0)
@@ -177,10 +186,16 @@ class NNUE(nn.Module):
 REC = [("p", "<u8"), ("o", "<u8"), ("s", "i1"), ("pm", "u1"), ("om", "u1"), ("st", "u1")]
 
 
-def load(path, dev, limit=None):
-    """nnue-dataset サブコマンドの出力を読む"""
+def load(path, dev, limit=None, pass_flip=False):
+    """nnue-dataset サブコマンドの出力を読む。
+    pass_flip: 手番側だけ打てない局面を、パスしたあとの局面（石差は符号を反転）に置き換える"""
     import numpy as np
     a = np.fromfile(path, dtype=np.dtype(REC), count=limit or -1)
+    if pass_flip:
+        m = (a["pm"] == 0) & (a["om"] > 0)
+        a["p"][m], a["o"][m] = a["o"][m], a["p"][m]
+        a["pm"][m], a["om"][m] = a["om"][m], a["pm"][m]
+        a["s"][m] = -a["s"][m]
     return {
         "p": torch.from_numpy(a["p"].view(np.int64).copy()).to(dev),
         "o": torch.from_numpy(a["o"].view(np.int64).copy()).to(dev),
