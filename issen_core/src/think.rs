@@ -638,7 +638,13 @@ impl<Eval: Evaluator> Searcher<Eval> {
         }
         let null_window = beta as i32 - alpha as i32 <= 1;
         let try_probcut = self.params.probcut && null_window && depth >= self.params.probcut_min_depth * DEPTH_SCALE;
-        if depth <= if self.reduce_shallow { DEPTH_SCALE } else { 3 * DEPTH_SCALE } {
+        if depth
+            <= if self.reduce_shallow {
+                DEPTH_SCALE
+            } else {
+                3 * DEPTH_SCALE
+            }
+        {
             if try_probcut {
                 if let Some(v) = self.probcut(board, alpha, beta, passed, depth, cut_node)? {
                     return Some((v, None));

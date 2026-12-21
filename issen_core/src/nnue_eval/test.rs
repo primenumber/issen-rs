@@ -243,7 +243,9 @@ fn check(
     extended: bool,
 ) {
     let mut rng = SmallRng::seed_from_u64(20261221);
-    let net = RandomNet::new(&mut rng, front, hidden, buckets, stages, groups, screlu, extended, extended);
+    let net = RandomNet::new(
+        &mut rng, front, hidden, buckets, stages, groups, screlu, extended, extended,
+    );
     let dir = std::env::temp_dir().join(format!("issen-nnue-test-{}-{name}", std::process::id()));
     net.write(&dir);
     let evaluator = NnueEvaluator::load(&dir).unwrap();
@@ -252,7 +254,10 @@ fn check(
         let board = random_board(&mut rng);
         let expected = net.reference_eval(board);
         assert_eq!(evaluator.eval(board), expected);
-        assert_eq!(evaluator.eval_with_mobility(board, board.mobility_bits()), expected);
+        assert_eq!(
+            evaluator.eval_with_mobility(board, board.mobility_bits()),
+            expected
+        );
         let children: Vec<(Board, u64)> = board
             .next_iter()
             .map(|(next, _)| (next, next.mobility_bits()))

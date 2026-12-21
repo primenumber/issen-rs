@@ -2,10 +2,10 @@
 // - midgame-stats: ProbCut の標準偏差を測る（浅い探索と深い探索の値の差の統計）
 // - midgame-match: 2 つの MidgameParams を対局させて強さを比べる
 use clap::ArgMatches;
+use issen_core::any_eval::*;
 use issen_core::bits::*;
 use issen_core::board::*;
 use issen_core::eval::*;
-use issen_core::any_eval::*;
 use issen_core::search::*;
 use issen_core::table::*;
 use issen_core::think::*;
@@ -17,11 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 // `buckets` × 1024 エントリの置換表を持つ探索器
-fn new_searcher(
-    evaluator: &Arc<AnyEvaluator>,
-    params: MidgameParams,
-    buckets: usize,
-) -> Searcher<AnyEvaluator> {
+fn new_searcher(evaluator: &Arc<AnyEvaluator>, params: MidgameParams, buckets: usize) -> Searcher<AnyEvaluator> {
     Searcher {
         evaluator: evaluator.clone(),
         cache: Arc::new(EvalCacheTable::new(buckets, 1024)),
@@ -326,12 +322,7 @@ pub(crate) fn play_game(
 }
 
 // 序盤のランダムな局面のうち、評価値が互角に近いもの
-pub(crate) fn gen_openings(
-    evaluator: &Arc<AnyEvaluator>,
-    count: usize,
-    plies: usize,
-    seed: u64,
-) -> Vec<Board> {
+pub(crate) fn gen_openings(evaluator: &Arc<AnyEvaluator>, count: usize, plies: usize, seed: u64) -> Vec<Board> {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut openings = Vec::new();
     let mut seen = std::collections::HashSet::new();

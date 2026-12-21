@@ -7,12 +7,12 @@ pub trait BitManip {
 }
 
 impl BitManip for u64 {
-    #[cfg(all(target_feature = "bmi2", not(feature="slow_pext")))]
+    #[cfg(all(target_feature = "bmi2", not(feature = "slow_pext")))]
     fn pext(&self, mask: u64) -> u64 {
         unsafe { _pext_u64(*self, mask) }
     }
 
-    #[cfg(not(all(target_feature = "bmi2", not(feature="slow_pext"))))]
+    #[cfg(not(all(target_feature = "bmi2", not(feature = "slow_pext"))))]
     fn pext(&self, mut mask: u64) -> u64 {
         let mut x = *self;
         x = x & mask;
@@ -127,8 +127,8 @@ pub const BASE3: [usize; 256] = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{RngExt, SeedableRng};
     use rand::rngs::SmallRng;
+    use rand::{RngExt, SeedableRng};
 
     fn flip_vertical_naive(x: u64) -> u64 {
         let mut res = 0;

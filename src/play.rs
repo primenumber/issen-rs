@@ -1,10 +1,10 @@
 use crate::book::*;
 use clap::ArgMatches;
+use issen_core::any_eval::*;
 use issen_core::bits::*;
 use issen_core::board::*;
 use issen_core::eval::*;
 use issen_core::hand::*;
-use issen_core::any_eval::*;
 use issen_core::search::*;
 use issen_core::setup::*;
 use issen_core::table::*;

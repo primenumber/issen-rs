@@ -329,7 +329,11 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
         reader.0.read_exact(&mut raw_rows).ok()?;
         let mut rows: Vec<i8x32> = Vec::with_capacity(config.stages * (config.rows + 1) * R);
         for stage in raw_rows.chunks_exact(config.rows * config.row_width) {
-            rows.extend(stage.chunks_exact(32).map(|c| u8x32::from_slice(c).cast::<i8>()));
+            rows.extend(
+                stage
+                    .chunks_exact(32)
+                    .map(|c| u8x32::from_slice(c).cast::<i8>()),
+            );
             // 詰め物の対称形が指す行（表ごとに、最後に置く）
             rows.extend(std::iter::repeat_n(i8x32::splat(0), R));
         }
@@ -351,7 +355,13 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
             );
             let w1_extra = std::array::from_fn(|k| {
                 let column: Vec<i32> = (0..hidden[0])
-                    .map(|o| if k < config.extras { raw_w1[o * inputs + config.front + k] as i32 } else { 0 })
+                    .map(|o| {
+                        if k < config.extras {
+                            raw_w1[o * inputs + config.front + k] as i32
+                        } else {
+                            0
+                        }
+                    })
                     .collect();
                 pad_vecs(&column)
             });
@@ -536,7 +546,10 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
                 h1.map(|h| unsafe { std::mem::transmute::<i16x16, [i32; 8]>(h.cast::<i16>()) });
             let pairs2 = &pairs2.as_flattened()[..8 * self.hidden_vecs[0]];
             let h2 = if self.hidden_vecs[1] == 1 {
-                [dense::<1>(&layers.w2, [layers.b2[0]], pairs2, shifts[1])[0], i32x16::splat(0)]
+                [
+                    dense::<1>(&layers.w2, [layers.b2[0]], pairs2, shifts[1])[0],
+                    i32x16::splat(0),
+                ]
             } else {
                 dense::<MAX_HIDDEN_VECS>(&layers.w2, layers.b2, pairs2, shifts[1])
             };

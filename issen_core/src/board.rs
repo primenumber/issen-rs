@@ -264,7 +264,10 @@ impl Board {
         !(self.player | self.opponent)
     }
 
-    #[cfg_attr(all(target_feature = "avx512f", feature = "wide_avx512"), allow(dead_code))]
+    #[cfg_attr(
+        all(target_feature = "avx512f", feature = "wide_avx512"),
+        allow(dead_code)
+    )]
     fn mobility_bits_simd(&self) -> u64 {
         let shift1 = Simd::from_array([1, 7, 9, 8]);
         let mask = Simd::from_array([
@@ -314,8 +317,14 @@ impl Board {
             flip = _mm512_ternarylogic_epi64(flip, pre, _mm512_rolv_epi64(flip, rot2), 0xf8);
             flip = _mm512_ternarylogic_epi64(flip, pre, _mm512_rolv_epi64(flip, rot2), 0xf8);
             let res = _mm512_rolv_epi64(flip, rot1);
-            let res256 = _mm256_or_si256(_mm512_castsi512_si256(res), _mm512_extracti64x4_epi64(res, 1));
-            let res128 = _mm_or_si128(_mm256_castsi256_si128(res256), _mm256_extracti128_si256(res256, 1));
+            let res256 = _mm256_or_si256(
+                _mm512_castsi512_si256(res),
+                _mm512_extracti64x4_epi64(res, 1),
+            );
+            let res128 = _mm_or_si128(
+                _mm256_castsi256_si128(res256),
+                _mm256_extracti128_si256(res256, 1),
+            );
             let res = _mm_cvtsi128_si64(_mm_or_si128(res128, _mm_unpackhi_epi64(res128, res128))) as u64;
             res & self.empty()
         }

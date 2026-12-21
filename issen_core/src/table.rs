@@ -375,7 +375,9 @@ fn advise_huge_pages<T>(vec: &Vec<T>) {
 impl ResCacheTable {
     /// エントリ数は `buckets` × `capacity_per_bucket`（バケットは分けない。設定の互換のための引数）
     pub fn new(buckets: usize, capacity_per_bucket: usize) -> ResCacheTable {
-        let clusters = (buckets * capacity_per_bucket).div_ceil(RES_CACHE_SLOTS).max(1);
+        let clusters = (buckets * capacity_per_bucket)
+            .div_ceil(RES_CACHE_SLOTS)
+            .max(1);
         // 領域に触る前にヒュージページを頼んでおく（初期化の書き込みで、最初からヒュージページが割り当てられる）
         let mut table = Vec::with_capacity(clusters);
         advise_huge_pages(&table);
@@ -399,7 +401,7 @@ impl ResCacheTable {
     pub fn prefetch(&self, board: Board) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let ptr = self.cluster(board) as *const AtomicResCluster as *const i8;
             _mm_prefetch::<_MM_HINT_T0>(ptr);
             _mm_prefetch::<_MM_HINT_T0>(ptr.add(64));

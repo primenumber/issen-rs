@@ -103,7 +103,15 @@ pub fn eval_rmse(matches: &ArgMatches) {
         }
     }
     // 石数の範囲ごとの（二乗誤差の和、絶対誤差の和、個数）
-    let ranges: [(i8, i8); 7] = [(4, 64), (16, 56), (4, 15), (16, 29), (30, 43), (44, 56), (57, 64)];
+    let ranges: [(i8, i8); 7] = [
+        (4, 64),
+        (16, 56),
+        (4, 15),
+        (16, 29),
+        (30, 43),
+        (44, 56),
+        (57, 64),
+    ];
     println!("stones      count   RMSE    MAE");
     for &(lo, hi) in ranges.iter() {
         let (mut se, mut ae, mut n) = (0.0, 0.0, 0usize);

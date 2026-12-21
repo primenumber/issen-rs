@@ -426,14 +426,7 @@ fn solve_inner_impl<Eval: Evaluator>(
             };
             let (res, best) = move_ordering_by_eval(solve_obj, board, (alpha, beta), passed, old_best, stat);
             if rem >= solve_obj.params.res_cache_limit && !solve_obj.stopped {
-                update_upper(
-                    solve_obj,
-                    board,
-                    res,
-                    best,
-                    (alpha, beta),
-                    (lower, upper),
-                );
+                update_upper(solve_obj, board, res, best, (alpha, beta), (lower, upper));
             }
             res
         }

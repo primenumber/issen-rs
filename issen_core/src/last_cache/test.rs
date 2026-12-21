@@ -1,7 +1,7 @@
 use super::*;
 
-use rand::{RngExt, SeedableRng};
 use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 
 fn solve_last_naive(board: Board) -> (i8, usize) {
     let pos = board.empty().trailing_zeros() as usize;

@@ -23,14 +23,19 @@ impl SearchingTable {
 
     fn new() -> Self {
         Self {
-            counts: (0..(1usize << Self::BITS)).map(|_| AtomicU32::new(0)).collect(),
+            counts: (0..(1usize << Self::BITS))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
         }
     }
 
     #[inline]
     fn slot(&self, board: Board) -> &AtomicU32 {
         let hash = board.player.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ board.opponent.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(31);
+            ^ board
+                .opponent
+                .wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+                .rotate_left(31);
         let index = (hash.wrapping_mul(0xff51_afd7_ed55_8ccd) >> (64 - Self::BITS)) as usize;
         unsafe { self.counts.get_unchecked(index) }
     }

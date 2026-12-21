@@ -605,7 +605,10 @@ impl<const N: usize> PatternEvaluator<N> {
         }
     }
 
-    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", feature = "wide_avx512"))))]
+    #[cfg(all(
+        target_feature = "avx2",
+        not(all(target_feature = "avx512f", feature = "wide_avx512"))
+    ))]
     #[inline]
     fn lookup_patterns(param: &Parameters, vidx: [u16x16; N]) -> i32 {
         // u16x16 を 32 ビットの 8 要素ずつ（要素 0-7 と 8-15）に広げる
