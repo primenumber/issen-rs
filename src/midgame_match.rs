@@ -5,7 +5,7 @@ use clap::ArgMatches;
 use issen_core::bits::*;
 use issen_core::board::*;
 use issen_core::eval::*;
-use issen_core::pattern_eval::*;
+use issen_core::any_eval::*;
 use issen_core::search::*;
 use issen_core::table::*;
 use issen_core::think::*;
@@ -18,10 +18,10 @@ use std::time::Instant;
 
 // `buckets` × 1024 エントリの置換表を持つ探索器
 fn new_searcher(
-    evaluator: &Arc<PatternLinearEvaluator>,
+    evaluator: &Arc<AnyEvaluator>,
     params: MidgameParams,
     buckets: usize,
-) -> Searcher<PatternLinearEvaluator> {
+) -> Searcher<AnyEvaluator> {
     Searcher {
         evaluator: evaluator.clone(),
         cache: Arc::new(EvalCacheTable::new(buckets, 1024)),
@@ -45,7 +45,7 @@ fn random_move<R: Rng>(board: Board, rng: &mut R) -> Option<Board> {
 
 // 浅い探索と乱択で進めた中盤の局面を作る
 fn gen_midgame_position<R: Rng>(
-    evaluator: &Arc<PatternLinearEvaluator>,
+    evaluator: &Arc<AnyEvaluator>,
     rng: &mut R,
     min_empties: i8,
     max_empties: i8,
@@ -83,7 +83,7 @@ pub fn midgame_stats(matches: &ArgMatches) {
     let count = *matches.get_one::<usize>("count").unwrap();
     let max_depth = *matches.get_one::<i32>("depth").unwrap();
     let table = matches.get_one::<String>("table").unwrap();
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new(table)).unwrap());
     let scale = evaluator.score_scale() as f64;
     let done = AtomicUsize::new(0);
     let results: Vec<(i8, Vec<i16>)> = (0..count)
@@ -144,9 +144,9 @@ pub fn midgame_stats(matches: &ArgMatches) {
 }
 
 struct Player {
-    searcher: Searcher<PatternLinearEvaluator>,
+    searcher: Searcher<AnyEvaluator>,
     // 勝敗読みに使う完全読みソルバー（置換表を対局の間で使い回す）
-    solve_obj: Option<SolveObj<PatternLinearEvaluator>>,
+    solve_obj: Option<SolveObj<AnyEvaluator>>,
     depth_sum: usize,
     node_sum: usize,
     moves: usize,
@@ -185,32 +185,38 @@ pub(crate) struct PlayerConfig {
     pub(crate) wld_ratio: f64,
 }
 
+// evaluators: A と B の評価関数
 pub(crate) fn play_game(
-    evaluator: &Arc<PatternLinearEvaluator>,
+    evaluators: &[Arc<AnyEvaluator>; 2],
     opening: Board,
     a_is_first: bool,
     configs: &[PlayerConfig; 2],
     endgame_empties: i8,
 ) -> GameResult {
-    let mut players = configs.clone().map(|config| Player {
-        // 置換表はスレッド数に合わせて大きくする（対局ごとに確保するので、必要以上に大きくしない）
-        searcher: new_searcher(evaluator, config.params, 256 * config.threads.min(4)),
-        solve_obj: (config.wld_empties > 0).then(|| {
-            SolveObj::new(
-                Arc::new(ResCacheTable::new(256, 4096)),
-                Arc::new(EvalCacheTable::new(64, 4096)),
-                evaluator.clone(),
-                SearchParams::default(),
-                0,
-            )
-        }),
-        depth_sum: 0,
-        node_sum: 0,
-        moves: 0,
-        wld_moves: 0,
-        wld_changed: 0,
-        wld_solved: 0,
-        wld_any_solved: 0,
+    let mut index = 0;
+    let mut players = configs.clone().map(|config| {
+        let evaluator = &evaluators[index];
+        index += 1;
+        Player {
+            // 置換表はスレッド数に合わせて大きくする（対局ごとに確保するので、必要以上に大きくしない）
+            searcher: new_searcher(evaluator, config.params, 256 * config.threads.min(4)),
+            solve_obj: (config.wld_empties > 0).then(|| {
+                SolveObj::new(
+                    Arc::new(ResCacheTable::new(256, 4096)),
+                    Arc::new(EvalCacheTable::new(64, 4096)),
+                    evaluator.clone(),
+                    SearchParams::default(),
+                    0,
+                )
+            }),
+            depth_sum: 0,
+            node_sum: 0,
+            moves: 0,
+            wld_moves: 0,
+            wld_changed: 0,
+            wld_solved: 0,
+            wld_any_solved: 0,
+        }
     });
     let solve_threads = configs[0].threads.max(configs[1].threads);
     let mut board = opening;
@@ -228,7 +234,7 @@ pub(crate) fn play_game(
             let mut solve_obj = SolveObj::new(
                 Arc::new(ResCacheTable::new(64, 4096)),
                 Arc::new(EvalCacheTable::new(64, 4096)),
-                evaluator.clone(),
+                evaluators[0].clone(),
                 SearchParams::default(),
                 0,
             );
@@ -251,6 +257,7 @@ pub(crate) fn play_game(
         }
         let player = &mut players[turn];
         let config = &configs[turn];
+        let evaluator = &evaluators[turn];
         let time_ms = config.time_ms;
         let start = Instant::now();
         let use_wld = popcnt(board.empty()) <= config.wld_empties;
@@ -320,7 +327,7 @@ pub(crate) fn play_game(
 
 // 序盤のランダムな局面のうち、評価値が互角に近いもの
 pub(crate) fn gen_openings(
-    evaluator: &Arc<PatternLinearEvaluator>,
+    evaluator: &Arc<AnyEvaluator>,
     count: usize,
     plies: usize,
     seed: u64,
@@ -404,7 +411,14 @@ pub fn midgame_match(matches: &ArgMatches) {
     eprintln!("A: {:?}", configs[0]);
     eprintln!("B: {:?}", configs[1]);
     eprintln!("games in parallel: {parallel_games}");
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
+    let load = |name: &str| {
+        let path = matches.get_one::<String>(name).unwrap_or(table);
+        eprintln!("{name}: {path}");
+        Arc::new(AnyEvaluator::load(Path::new(path)).unwrap())
+    };
+    // 開始局面は table の評価関数で選ぶ（A・B の評価関数によらず同じ局面になる）
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new(table)).unwrap());
+    let evaluators = [load("table-a"), load("table-b")];
     let openings = gen_openings(&evaluator, games, plies, seed);
     let done = AtomicUsize::new(0);
     let start = Instant::now();
@@ -412,8 +426,8 @@ pub fn midgame_match(matches: &ArgMatches) {
     let results: Vec<(GameResult, GameResult)> = openings
         .par_iter()
         .map(|&opening| {
-            let r1 = play_game(&evaluator, opening, true, &configs, endgame_empties);
-            let r2 = play_game(&evaluator, opening, false, &configs, endgame_empties);
+            let r1 = play_game(&evaluators, opening, true, &configs, endgame_empties);
+            let r2 = play_game(&evaluators, opening, false, &configs, endgame_empties);
             let c = done.fetch_add(1, Ordering::Relaxed) + 1;
             if c % 20 == 0 {
                 eprintln!("{c}/{games} pairs ({:.0}s)", start.elapsed().as_secs_f64());

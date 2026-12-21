@@ -1,0 +1,179 @@
+// NNUE 評価関数の学習と検証のためのツール
+// - nnue-dataset: テキストのデータセット（gen-dataset の出力）を、学習スクリプト tools/nnue/train.py が読むバイナリにする
+// - eval-rmse: データセットの石差に対する評価関数の誤差を、石数の範囲ごとに測る
+// - eval-bench: 評価関数の速度を1スレッドで測る
+use clap::ArgMatches;
+use issen_core::any_eval::*;
+use issen_core::bits::*;
+use issen_core::board::*;
+use issen_core::eval::*;
+use rayon::prelude::*;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::time::Instant;
+
+/// バイナリのデータセットの1レコードの大きさ。
+/// player (u64 LE), opponent (u64 LE), 石差 (i8), 手番側の着手可能数 (u8), 相手の着手可能数 (u8), 石数 (u8)
+pub const RECORD_SIZE: usize = 20;
+
+fn load_text_dataset(path: &Path) -> Vec<(Board, i8)> {
+    let mut reader = BufReader::new(File::open(path).unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let count: usize = line.trim().parse().unwrap();
+    let mut dataset = Vec::with_capacity(count);
+    for _ in 0..count {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let mut fields = line.split_whitespace();
+        let player = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let opponent = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let score: i8 = fields.next().unwrap().parse().unwrap();
+        dataset.push((Board { player, opponent }, score));
+    }
+    dataset
+}
+
+fn load_binary_dataset(path: &Path) -> Vec<(Board, i8)> {
+    let mut buf = Vec::new();
+    File::open(path).unwrap().read_to_end(&mut buf).unwrap();
+    buf.chunks_exact(RECORD_SIZE)
+        .map(|r| {
+            let player = u64::from_le_bytes(r[0..8].try_into().unwrap());
+            let opponent = u64::from_le_bytes(r[8..16].try_into().unwrap());
+            (Board { player, opponent }, r[16] as i8)
+        })
+        .collect()
+}
+
+/// 拡張子が `.txt` ならテキスト、それ以外はバイナリとして読む
+pub fn load_dataset(path: &Path) -> Vec<(Board, i8)> {
+    if path.extension().is_some_and(|e| e == "txt") {
+        load_text_dataset(path)
+    } else {
+        load_binary_dataset(path)
+    }
+}
+
+pub fn nnue_dataset(matches: &ArgMatches) {
+    let input_path = matches.get_one::<String>("INPUT").unwrap();
+    let output_path = matches.get_one::<String>("OUTPUT").unwrap();
+    let dataset = load_text_dataset(Path::new(input_path));
+    eprintln!("{} positions", dataset.len());
+    let records: Vec<[u8; RECORD_SIZE]> = dataset
+        .par_iter()
+        .map(|&(board, score)| {
+            let mut r = [0u8; RECORD_SIZE];
+            r[0..8].copy_from_slice(&board.player.to_le_bytes());
+            r[8..16].copy_from_slice(&board.opponent.to_le_bytes());
+            r[16] = score as u8;
+            r[17] = popcnt(board.mobility_bits()) as u8;
+            r[18] = popcnt(board.pass_unchecked().mobility_bits()) as u8;
+            r[19] = popcnt(board.player | board.opponent) as u8;
+            r
+        })
+        .collect();
+    let mut writer = BufWriter::new(File::create(output_path).unwrap());
+    for r in records.iter() {
+        writer.write_all(r).unwrap();
+    }
+}
+
+pub fn eval_rmse(matches: &ArgMatches) {
+    let input_path = matches.get_one::<String>("INPUT").unwrap();
+    let table = matches.get_one::<String>("table").unwrap();
+    let dump = matches.get_one::<String>("dump");
+    let evaluator = AnyEvaluator::load(Path::new(table)).unwrap();
+    let dataset = load_dataset(Path::new(input_path));
+    let scale = evaluator.score_scale() as f64;
+    let start = Instant::now();
+    let values: Vec<i16> = dataset
+        .par_iter()
+        .map(|&(board, _)| evaluator.eval(board))
+        .collect();
+    let elapsed = start.elapsed();
+    if let Some(dump) = dump {
+        // 学習スクリプトの値と突き合わせるための、評価値（i16 LE）の列
+        let mut writer = BufWriter::new(File::create(dump).unwrap());
+        for v in values.iter() {
+            writer.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
+    // 石数の範囲ごとの（二乗誤差の和、絶対誤差の和、個数）
+    let ranges: [(i8, i8); 7] = [(4, 64), (16, 56), (4, 15), (16, 29), (30, 43), (44, 56), (57, 64)];
+    println!("stones      count   RMSE    MAE");
+    for &(lo, hi) in ranges.iter() {
+        let (mut se, mut ae, mut n) = (0.0, 0.0, 0usize);
+        for (&(board, score), &v) in dataset.iter().zip(values.iter()) {
+            let stones = popcnt(board.player | board.opponent);
+            if stones < lo || stones > hi {
+                continue;
+            }
+            let diff = v as f64 / scale - score as f64;
+            se += diff * diff;
+            ae += diff.abs();
+            n += 1;
+        }
+        if n > 0 {
+            println!(
+                "{lo:2}-{hi:2} {n:10} {:6.3} {:6.3}",
+                (se / n as f64).sqrt(),
+                ae / n as f64
+            );
+        }
+    }
+    eprintln!(
+        "{:.1} ns/eval (all threads, wall {:.2}s)",
+        elapsed.as_nanos() as f64 / dataset.len() as f64 * rayon::current_num_threads() as f64,
+        elapsed.as_secs_f64()
+    );
+}
+
+pub fn eval_bench(matches: &ArgMatches) {
+    let input_path = matches.get_one::<String>("INPUT").unwrap();
+    let count = *matches.get_one::<usize>("count").unwrap();
+    let mut dataset = load_dataset(Path::new(input_path));
+    dataset.retain(|(board, _)| {
+        let stones = popcnt(board.player | board.opponent);
+        (16..=56).contains(&stones)
+    });
+    dataset.truncate(count);
+    // 探索の葉と同じ形: 局面ごとに、子局面をまとめて評価する
+    let families: Vec<(Board, Vec<(Board, u64)>)> = dataset
+        .iter()
+        .map(|&(board, _)| {
+            let children = board
+                .next_iter()
+                .map(|(next, _)| (next, next.mobility_bits()))
+                .collect();
+            (board, children)
+        })
+        .collect();
+    let children_count: usize = families.iter().map(|(_, c)| c.len()).sum();
+    for table in matches.get_many::<String>("table").unwrap() {
+        let evaluator = AnyEvaluator::load(Path::new(table)).unwrap();
+        let mut best = [f64::MAX; 2];
+        let mut sum = 0i64;
+        for _ in 0..5 {
+            let start = Instant::now();
+            for &(board, _) in dataset.iter() {
+                sum += evaluator.eval(board) as i64;
+            }
+            best[0] = best[0].min(start.elapsed().as_nanos() as f64 / dataset.len() as f64);
+            let start = Instant::now();
+            let mut scores = [0i16; 64];
+            for (board, children) in families.iter() {
+                evaluator.eval_children(*board, children, &mut scores[..children.len()]);
+                sum += scores[0] as i64;
+            }
+            best[1] = best[1].min(start.elapsed().as_nanos() as f64 / children_count as f64);
+        }
+        println!(
+            "{table}: eval {:.1} ns, eval_children {:.1} ns/child (checksum {sum})",
+            best[0], best[1]
+        );
+    }
+}

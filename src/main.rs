@@ -2,6 +2,7 @@
 mod book;
 mod compression;
 mod midgame_match;
+mod nnue_tools;
 mod spsa;
 mod play;
 mod record;
@@ -13,6 +14,7 @@ mod train;
 use crate::book::*;
 use crate::compression::*;
 use crate::midgame_match::*;
+use crate::nnue_tools::*;
 use crate::spsa::*;
 use crate::play::*;
 use crate::remote::*;
@@ -563,6 +565,16 @@ fn main() {
                     Arg::new("table")
                         .long("table")
                         .default_value("table-220710"),
+                )
+                .arg(
+                    Arg::new("table-a")
+                        .long("table-a")
+                        .help("Evaluator of A (a pattern table or an NNUE directory; default: --table)"),
+                )
+                .arg(
+                    Arg::new("table-b")
+                        .long("table-b")
+                        .help("Evaluator of B (default: --table)"),
                 ),
         )
         .subcommand(
@@ -609,6 +621,44 @@ fn main() {
                 )
                 .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
                 .arg(Arg::new("table").long("table").default_value("table-220710")),
+        )
+        .subcommand(
+            Command::new("nnue-dataset")
+                .about("Convert a text dataset to the binary format for tools/nnue/train.py")
+                .arg(arg_input_file.clone())
+                .arg(arg_output_file.clone()),
+        )
+        .subcommand(
+            Command::new("eval-rmse")
+                .about("Measure the error of an evaluator against the scores of a dataset")
+                .arg(arg_input_file.clone())
+                .arg(
+                    Arg::new("table")
+                        .long("table")
+                        .default_value("table-220710"),
+                )
+                .arg(
+                    Arg::new("dump")
+                        .long("dump")
+                        .help("Write the evaluation values (i16 LE) to this file"),
+                ),
+        )
+        .subcommand(
+            Command::new("eval-bench")
+                .about("Measure the speed of evaluators on the positions of a dataset (single thread)")
+                .arg(arg_input_file.clone())
+                .arg(
+                    Arg::new("count")
+                        .short('n')
+                        .default_value("200000")
+                        .value_parser(value_parser!(usize)),
+                )
+                .arg(
+                    Arg::new("table")
+                        .long("table")
+                        .action(ArgAction::Append)
+                        .default_value("table-220710"),
+                ),
         )
         .subcommand(Command::new("codingame").about("Codingame player"))
         .subcommand(Command::new("worker").about("worker mode"))
@@ -674,6 +724,15 @@ fn main() {
         }
         Some(("midgame-spsa", matches)) => {
             midgame_spsa(matches);
+        }
+        Some(("nnue-dataset", matches)) => {
+            nnue_dataset(matches);
+        }
+        Some(("eval-rmse", matches)) => {
+            eval_rmse(matches);
+        }
+        Some(("eval-bench", matches)) => {
+            eval_bench(matches);
         }
         Some(("codingame", matches)) => {
             codingame(matches).unwrap();
