@@ -4,3 +4,7 @@
 table/*
 /table-220710/
 /table220710.tar.gz
+/tools/nnue/.venv/
+/tools/nnue/runs/
+/tools/nnue/__pycache__/
+/nnue-*/
