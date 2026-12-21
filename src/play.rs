@@ -4,7 +4,7 @@ use issen_core::bits::*;
 use issen_core::board::*;
 use issen_core::eval::*;
 use issen_core::hand::*;
-use issen_core::pattern_eval::*;
+use issen_core::any_eval::*;
 use issen_core::search::*;
 use issen_core::setup::*;
 use issen_core::table::*;
@@ -297,7 +297,7 @@ macro_rules! parse_input {
 pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     let res_cache = Arc::new(ResCacheTable::new(512, 4096));
     let eval_cache = Arc::new(EvalCacheTable::new(512, 4096));
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new("table-220710")).unwrap());
     let search_params = SearchParams {
         parallel_algorithm: ParallelAlgorithm::Abdada,
         ybwc_split_all: true,

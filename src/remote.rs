@@ -8,7 +8,7 @@ use hyper_util::rt::TokioIo;
 use issen_core::board::*;
 use issen_core::endgame::*;
 use issen_core::eval::*;
-use issen_core::pattern_eval::*;
+use issen_core::any_eval::*;
 use issen_core::search::*;
 use issen_core::table::*;
 use std::net::SocketAddr;
@@ -67,7 +67,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         aspiration: false,
         pin_threads: false,
     };
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new("table-220710")).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new("table-220710")).unwrap());
     let res_cache = Arc::new(ResCacheTable::new(256, 65536));
     let eval_cache = Arc::new(EvalCacheTable::new(256, 65536));
     let solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, search_params, 0);

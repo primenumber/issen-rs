@@ -1,4 +1,4 @@
-use crate::pattern_eval::*;
+use crate::any_eval::*;
 use crate::search::*;
 use crate::setup::*;
 use std::path::PathBuf;
@@ -9,6 +9,6 @@ pub fn workspace_path(rel: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).join(rel)
 }
 
-pub fn setup_for_test() -> SolveObj<PatternLinearEvaluator> {
+pub fn setup_for_test() -> SolveObj<AnyEvaluator> {
     setup_with_table(&workspace_path("table-220710"))
 }
