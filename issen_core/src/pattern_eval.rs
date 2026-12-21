@@ -436,7 +436,7 @@ impl Parameters {
 const INDICES_VECTORIZER_VECTOR_ELEMENTS: usize = 16;
 
 // N: パターンの対称形のインデックスを入れる u16x16 の本数（対称形の数を 16 ずつに切り上げたもの）
-struct IndicesVectorizer<const W: usize, const N: usize> {
+pub(crate) struct IndicesVectorizer<const W: usize, const N: usize> {
     indices: Vec<u16>,
 }
 
@@ -444,7 +444,7 @@ impl<const W: usize, const N: usize> IndicesVectorizer<W, N> {
     const LEN: usize = N * INDICES_VECTORIZER_VECTOR_ELEMENTS;
 
     // cell_orders: パターンの対称形ごとの、インデックスの各桁に対応するマス（Parameters::cell_orders）
-    fn new(cell_orders: &[Vec<u64>]) -> Self {
+    pub(crate) fn new(cell_orders: &[Vec<u64>]) -> Self {
         assert!(cell_orders.len() <= Self::LEN);
         let chunk_count = (64 + W - 1) / W;
         let mut indices = Vec::new();
@@ -472,7 +472,7 @@ impl<const W: usize, const N: usize> IndicesVectorizer<W, N> {
     }
 
     #[inline]
-    fn feature_indices(&self, board: Board) -> [u16x16; N] {
+    pub(crate) fn feature_indices(&self, board: Board) -> [u16x16; N] {
         let mut indices = [Simd::splat(0); N];
         let mask: u64 = (1 << W) - 1;
         let chunk_count = (64 + W - 1) / W;
@@ -511,12 +511,36 @@ impl<const W: usize, const N: usize> IndicesVectorizer<W, N> {
         }
         indices
     }
+
+    // 子局面のインデックスを、親局面からの差分で求める。
+    // インデックスは各マスの寄与の和（手番側の石は1倍、相手の石は2倍）なので、
+    // 手番を入れ替えた親局面のインデックス `base`（`feature_indices(board.pass_unchecked())`）に、
+    // 置いた石と返した石の寄与（相手の石として2倍、返した石は元の1倍を引いて差し引き1倍）を足せばよい
+    #[inline]
+    pub(crate) fn child_indices(&self, base: &[u16x16; N], board: Board, child: Board) -> [u16x16; N] {
+        let placed = board.empty() & !child.empty();
+        let flipped = board.opponent & !child.player;
+        let mut vidx = *base;
+        let placed_indices = self.square_indices(placed.trailing_zeros() as usize);
+        for (idx, &v) in vidx.iter_mut().zip(placed_indices.iter()) {
+            *idx += v + v;
+        }
+        let mut remain = flipped;
+        while remain != 0 {
+            let pos = remain.trailing_zeros() as usize;
+            remain &= remain - 1;
+            for (idx, &v) in vidx.iter_mut().zip(self.square_indices(pos).iter()) {
+                *idx += v;
+            }
+        }
+        vidx
+    }
 }
 
 // configuable
-const INDICES_VECTORIZER_PACK_SIZE: usize = 8;
+pub(crate) const INDICES_VECTORIZER_PACK_SIZE: usize = 8;
 
-fn pow3(x: i8) -> usize {
+pub(crate) fn pow3(x: i8) -> usize {
     if x == 0 {
         1
     } else {
@@ -524,11 +548,11 @@ fn pow3(x: i8) -> usize {
     }
 }
 
-const SCALE: i16 = 256;
-const EVAL_SCORE_MAX: i16 = BOARD_SIZE as i16 * SCALE;
-const EVAL_SCORE_MIN: i16 = -EVAL_SCORE_MAX;
+pub(crate) const SCALE: i16 = 256;
+pub(crate) const EVAL_SCORE_MAX: i16 = BOARD_SIZE as i16 * SCALE;
+pub(crate) const EVAL_SCORE_MIN: i16 = -EVAL_SCORE_MAX;
 
-fn smooth_val(raw_score: i32) -> i16 {
+pub(crate) fn smooth_val(raw_score: i32) -> i16 {
     let scale32 = SCALE as i32;
     (if raw_score > 63 * scale32 {
         (BOARD_SIZE as i32) * scale32 - scale32 * scale32 / (raw_score - 62 * scale32)
@@ -669,35 +693,13 @@ impl<const N: usize> PatternEvaluator<N> {
         score
     }
 
-    // 子局面のパターンのインデックスを、親局面からの差分で求める。
-    // インデックスは各マスの寄与の和（手番側の石は1倍、相手の石は2倍）なので、
-    // 手番を入れ替えた親局面のインデックスに、置いた石と返した石の寄与（相手の石として2倍、
-    // 返した石は元の1倍を引いて差し引き1倍）を足せばよい
+    // 子局面のパターンのインデックスを、親局面からの差分で求める（IndicesVectorizer::child_indices）
     #[inline]
     fn eval_children(&self, board: Board, children: &[(Board, u64)], scores: &mut [i16]) {
         let base = self.vectorizer.feature_indices(board.pass_unchecked());
         for (score, &(child, mobility)) in scores.iter_mut().zip(children.iter()) {
             debug_assert_eq!(mobility, child.mobility_bits());
-            let placed = board.empty() & !child.empty();
-            let flipped = board.opponent & !child.player;
-            let mut vidx = base;
-            let placed_indices = self
-                .vectorizer
-                .square_indices(placed.trailing_zeros() as usize);
-            for (idx, &v) in vidx.iter_mut().zip(placed_indices.iter()) {
-                *idx += v + v;
-            }
-            let mut remain = flipped;
-            while remain != 0 {
-                let pos = remain.trailing_zeros() as usize;
-                remain &= remain - 1;
-                for (idx, &v) in vidx
-                    .iter_mut()
-                    .zip(self.vectorizer.square_indices(pos).iter())
-                {
-                    *idx += v;
-                }
-            }
+            let vidx = self.vectorizer.child_indices(&base, board, child);
             *score = smooth_val(self.eval_from_indices(child, mobility, vidx));
         }
     }
