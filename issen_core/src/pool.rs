@@ -2,7 +2,7 @@
 mod test;
 use parking_lot::{Condvar, Mutex};
 use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -193,7 +193,11 @@ impl<T: Send + 'static> WorkerPool<T> {
         }
         // 常駐スレッドを固定しているなら、自分も仕事のあいだだけ、空けてある CPU に固定する
         // （固定しないと、固定された常駐スレッドと同じ CPU に置かれて、番号 0 の仕事が遅くなることがある）
-        let old_affinity = if self.pinned { pin_current_thread(0) } else { None };
+        let old_affinity = if self.pinned {
+            pin_current_thread(0)
+        } else {
+            None
+        };
         // 自分がパニックしても、常駐スレッドが job を使い終わるまでは戻らない
         let result0 = catch_unwind(AssertUnwindSafe(|| f(0, context0)));
         let panic = {

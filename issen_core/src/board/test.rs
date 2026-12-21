@@ -1,8 +1,8 @@
 extern crate test;
 use super::*;
 use crate::test_util::*;
-use rand::{RngExt, SeedableRng};
 use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::num::Wrapping;

@@ -213,7 +213,9 @@ fn gen_opening(rng: &mut SmallRng) -> (Board, Vec<Hand>) {
     hands.push(initial_hand);
     board = board.play_hand(initial_hand).unwrap();
     // NOTE: Prevent searcher from always choosing D6
-    let second_hand = if rng.random_bool(0.5) { "D6" } else { "F6" }.parse().unwrap();
+    let second_hand = if rng.random_bool(0.5) { "D6" } else { "F6" }
+        .parse()
+        .unwrap();
     hands.push(second_hand);
     board = board.play_hand(second_hand).unwrap();
     (board, hands)

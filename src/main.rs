@@ -2,21 +2,21 @@
 mod book;
 mod compression;
 mod midgame_match;
-mod spsa;
 mod play;
 mod record;
 mod remote;
 mod serializer;
 mod sparse_mat;
+mod spsa;
 mod train;
 
 use crate::book::*;
 use crate::compression::*;
 use crate::midgame_match::*;
-use crate::spsa::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::serializer::*;
+use crate::spsa::*;
 use crate::train::*;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use issen_core::board::*;

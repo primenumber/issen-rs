@@ -24,7 +24,9 @@ pub fn clean_record(matches: &ArgMatches) {
 
     let mut result = Vec::new();
     for record in load_records(Path::new(input_path)).unwrap() {
-        let Ok(record) = record else { continue; };
+        let Ok(record) = record else {
+            continue;
+        };
         if let Ok(_timeline) = record.timeline() {
             result.push(record);
         }
