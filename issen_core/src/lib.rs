@@ -7,6 +7,7 @@ pub mod eval;
 pub mod hand;
 pub mod last_cache;
 pub mod midgame;
+pub mod nnue_eval;
 pub mod pattern_eval;
 mod pool;
 pub mod search;
