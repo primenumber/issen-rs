@@ -1,3 +1,4 @@
+mod split;
 use crate::bits::*;
 use crate::board::*;
 use crate::eval::*;
@@ -5,7 +6,10 @@ use crate::hand::*;
 use crate::table::*;
 use arrayvec::ArrayVec;
 use serde::{Deserialize, Serialize};
+use split::*;
+pub use split::{ParallelContext, MIDGAME_IDLE_NANOS};
 use std::cmp::max;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -67,6 +71,18 @@ pub struct MidgameParams {
     /// 並列探索で、補助スレッド（番号 1 以上）が反復深化の深さをスレッドごとにずらして飛ばす。
     /// false なら全スレッドが同じ深さを順に探索する
     pub smp_skip_depths: bool,
+    /// 並列探索のスレッドを、この数ずつの組に分ける。組の中は YBWC で1つの木を分担し、
+    /// 組どうしは lazy SMP（置換表だけを共有）で並列に探索する。
+    /// 1 なら全スレッドが別々の組（純粋な lazy SMP）、0 なら全スレッドで1つの組（純粋な YBWC）
+    pub smp_team_size: usize,
+    /// YBWC で分割する局面の最小の深さ（手数。4 より小さい値は 4 とみなす）
+    pub split_min_depth: i32,
+    /// βカットが起きると見込まれる局面を YBWC で分割したとき、この数の手がカットせずに終わるまでは、
+    /// ほかに仕事が無いスレッドだけが手伝う
+    pub split_cut_wait: usize,
+    /// YBWC で、長男を読み終えるのを待たずに分割する局面。0 なら無し、1 なら全部の手を読む見込みの局面
+    /// （all node）、2 ならβカットが起きると見込まれる局面（cut node）も。PV の局面では常に長男を待つ
+    pub split_eager: usize,
     /// 評価値の差で浅く読む量を決める閾値（石数）。子局面の評価値が α よりこれだけ低いと、
     /// それぞれ 2・3・4 手浅く読む
     pub reduce_margin1: f32,
@@ -109,6 +125,10 @@ impl Default for MidgameParams {
             iir_min_depth: 0,
             thread_voting: false,
             smp_skip_depths: true,
+            smp_team_size: 1,
+            split_min_depth: 8,
+            split_cut_wait: 0,
+            split_eager: 1,
             reduce_margin1: 2.94,
             reduce_margin2: 4.96,
             reduce_margin3: 8.01,
@@ -235,6 +255,8 @@ pub struct Searcher<Eval: Evaluator> {
     /// 深さ2・3の探索でも、評価値で手を並べ、見込みの薄い手を浅く読む
     /// （完全読みの手の並べ替え用。false なら深さ4以上だけ）
     pub reduce_shallow: bool,
+    /// 並列探索に参加しているときの情報。think_parallel がスレッドごとに設定するので、作るときは None でよい
+    pub parallel: Option<ParallelContext>,
 }
 
 // 2 番目以降の手の扱い
@@ -258,6 +280,7 @@ impl<Eval: Evaluator> Clone for Searcher<Eval> {
             params: self.params.clone(),
             history: self.history.clone(),
             reduce_shallow: self.reduce_shallow,
+            parallel: self.parallel.clone(),
         }
     }
 }
@@ -439,6 +462,11 @@ impl<Eval: Evaluator> Searcher<Eval> {
         v.sort_by(|a, b| (a.2, a.3).cmp(&(b.2, b.3)));
         let mut res = self.evaluator.score_min();
         let mut best = None;
+        // null window の局面では長男を読んでも α は変わらないので、長男を待たずに分割できる
+        // （カットされる見込みの局面では、長男でカットされたら弟を読んだ分が無駄になる）
+        if !pv_node && self.params.split_eager > cut_node as usize && self.should_split(v.len(), depth) {
+            return self.split_inner(&v, (alpha, beta), depth, res, 0, pv_node, cut_node);
+        }
         for (i, &(next, pos, _, eval_score)) in v.iter().enumerate() {
             if i == 0 {
                 // PV ノードの最初の手は PV ノード、cut node の最初の手は all node（その逆も）
@@ -489,6 +517,10 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 self.update_history(&v[..i], pos, depth);
                 return Some((res, best.unwrap()));
             }
+            if i == 0 && self.should_split(v.len() - 1, depth) {
+                // 長男を読み終えたので、残りの手は組のスレッドで分担する
+                return self.split_inner(&v, (alpha, beta), depth, res, 1, pv_node, cut_node);
+            }
         }
         if v.is_empty() {
             if passed {
@@ -506,6 +538,48 @@ impl<Eval: Evaluator> Searcher<Eval> {
             }
         }
         Some((res, best.unwrap()))
+    }
+
+    // think_impl の局面の手 v のうち start 番目以降を、組のスレッドで分担して読む
+    #[allow(clippy::too_many_arguments)]
+    fn split_inner(
+        &mut self,
+        v: &[(Board, Hand, i32, i16)],
+        (alpha, beta): (i16, i16),
+        depth: i32,
+        res: i16,
+        start: usize,
+        pv_node: bool,
+        cut_node: bool,
+    ) -> Option<(i16, Hand)> {
+        let moves = v
+            .iter()
+            .map(|&(board, _, _, eval_score)| SplitMove { board, eval_score })
+            .collect();
+        let split = self.search_split(
+            moves,
+            SplitArgs {
+                kind: SplitKind::Inner { pv_node, cut_node },
+                alpha,
+                beta,
+                depth,
+                res,
+                start,
+                wait: if cut_node {
+                    self.params.split_cut_wait
+                } else {
+                    0
+                },
+            },
+        );
+        if !split.complete {
+            return None;
+        }
+        let best = v[split.best].1;
+        if split.res >= beta {
+            self.update_history(&v[..split.best], best, depth);
+        }
+        Some((split.res, best))
     }
 
     // 2 番目以降の手（i 番目、子局面の評価値が eval_score）を読むか、読むならどの深さまで読むかを決める
@@ -683,6 +757,11 @@ impl<Eval: Evaluator> Searcher<Eval> {
                         return None;
                     }
                 }
+            }
+            if let Some(p) = &self.parallel
+                && p.aborted(depth)
+            {
+                return None;
             }
             let min_cache_depth = 4 * DEPTH_SCALE;
             let (lower, upper, old_best) = if depth >= min_cache_depth {
@@ -863,6 +942,37 @@ impl<Eval: Evaluator> Searcher<Eval> {
             if score >= beta {
                 break;
             }
+            if i == 0 && self.should_split(root_moves.len() - 1, depth) {
+                let moves = root_moves
+                    .iter()
+                    .map(|m| SplitMove {
+                        board: m.board,
+                        eval_score: 0,
+                    })
+                    .collect();
+                let args = SplitArgs {
+                    kind: SplitKind::Root,
+                    alpha: current_alpha,
+                    beta,
+                    depth,
+                    res: score,
+                    start: 1,
+                    wait: 0,
+                };
+                let split = self.search_split(moves, args);
+                if !split.complete {
+                    let partial = (first_ok && split.best != 0).then(|| (split.res, root_moves[split.best].hand));
+                    return RootSearchResult::Aborted(partial);
+                }
+                for (m, score) in root_moves.iter_mut().zip(split.scores) {
+                    if let Some(score) = score {
+                        m.score = score;
+                    }
+                }
+                best_score = split.res;
+                best_index = split.best;
+                break;
+            }
         }
         // 最善手を先頭に、残りは前の値の順に並べる
         root_moves[..=best_index].rotate_right(1);
@@ -953,6 +1063,13 @@ impl<Eval: Evaluator> Searcher<Eval> {
                             hand = h;
                             current_depth = depth;
                             scores_by_depth[depth as usize] = Some(s);
+                            if self
+                                .parallel
+                                .as_ref()
+                                .is_some_and(|p| p.reached_target(depth))
+                            {
+                                return (score, hand, current_depth as i8);
+                            }
                             break;
                         }
                     }
@@ -1008,6 +1125,13 @@ impl<Eval: Evaluator> Searcher<Eval> {
             score = t.0;
             hand = t.1;
             current_depth = depth;
+            if self
+                .parallel
+                .as_ref()
+                .is_some_and(|p| p.reached_target(depth))
+            {
+                break;
+            }
         }
         (score, hand, current_depth as i8)
     }
@@ -1037,7 +1161,8 @@ pub fn think_parallel<Eval: Evaluator>(
     think_parallel_with_threads(searcher, board, alpha, beta, passed, num_cpus::get())
 }
 
-/// `threads` スレッドで探索する（lazy SMP）。返り値は（評価値、最善手、深さ、ノード数）
+/// `threads` スレッドで探索する。返り値は（評価値、最善手、深さ、ノード数）。
+/// 並列化の方法（lazy SMP・YBWC・その組み合わせ）は `MidgameParams::smp_team_size` で決まる
 pub fn think_parallel_with_threads<Eval: Evaluator>(
     searcher: &Searcher<Eval>,
     board: Board,
@@ -1046,21 +1171,78 @@ pub fn think_parallel_with_threads<Eval: Evaluator>(
     passed: bool,
     threads: usize,
 ) -> (i16, Hand, i8, usize) {
+    think_parallel_impl(searcher, board, alpha, beta, passed, threads, None)
+}
+
+/// `think_parallel_with_threads` と同じだが、どれかの組が深さ `target_depth`（手数）以上を読み終えたら
+/// 全スレッドの探索を終える（並列化の速さを、同じ深さに届くまでの時間で比べるため）
+pub fn think_parallel_to_depth<Eval: Evaluator>(
+    searcher: &Searcher<Eval>,
+    board: Board,
+    alpha: i16,
+    beta: i16,
+    passed: bool,
+    threads: usize,
+    target_depth: i32,
+) -> (i16, Hand, i8, usize) {
+    think_parallel_impl(
+        searcher,
+        board,
+        alpha,
+        beta,
+        passed,
+        threads,
+        Some(target_depth),
+    )
+}
+
+fn think_parallel_impl<Eval: Evaluator>(
+    searcher: &Searcher<Eval>,
+    board: Board,
+    alpha: i16,
+    beta: i16,
+    passed: bool,
+    threads: usize,
+    target_depth: Option<i32>,
+) -> (i16, Hand, i8, usize) {
+    let threads = threads.max(1);
+    let team_size = match searcher.params.smp_team_size {
+        0 => threads,
+        size => size.min(threads),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    // 割り切れないときは、最後の組が小さくなる
+    let teams: Vec<Arc<Team>> = (0..threads)
+        .step_by(team_size)
+        .map(|start| Team::new(team_size.min(threads - start), stop.clone()))
+        .collect();
     thread::scope(|s| {
         let mut handles = Vec::new();
-        for i in 0..threads.max(1) {
+        for i in 0..threads {
+            let team = &teams[i / team_size];
             handles.push(s.spawn(move || {
                 let mut ctx = searcher.clone();
-                let (score, hand, depth) = ctx.iterative_think(board, alpha, beta, passed, 3, i);
-                (score, hand, depth, ctx.node_count)
+                if team_size > 1 || target_depth.is_some() {
+                    ctx.join_team(team.clone(), i % team_size, target_depth);
+                }
+                if i % team_size == 0 {
+                    let (score, hand, depth) = ctx.iterative_think(board, alpha, beta, passed, 3, i / team_size);
+                    team.finish();
+                    (Some((score, hand, depth)), ctx.node_count)
+                } else {
+                    ctx.help_team();
+                    (None, ctx.node_count)
+                }
             }));
         }
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let node_count = results.iter().map(|r| r.3).sum();
+        let all: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let node_count = all.iter().map(|r| r.1).sum();
+        // 組ごとの結果
+        let results: Vec<_> = all.into_iter().filter_map(|r| r.0).collect();
         let (score, hand, depth) = if searcher.params.thread_voting {
             vote_threads(&results, searcher.evaluator.score_scale())
         } else {
-            // 最も深く読んだスレッドの結果（同じ深さなら番号の小さいスレッド）
+            // 最も深く読んだ組の結果（同じ深さなら番号の小さい組）
             let mut best = 0;
             for (i, r) in results.iter().enumerate() {
                 if r.2 > results[best].2 {
@@ -1075,10 +1257,10 @@ pub fn think_parallel_with_threads<Eval: Evaluator>(
 
 // Stockfish のスレッドの投票。各スレッドが自分の最善手に（評価値 - 最低の評価値 + 1 石）× 深さ を投票し、
 // 得票の最も多い手を選ぶ。値と深さはその手を選んだスレッドのうち最も深く読んだものを使う
-fn vote_threads(results: &[(i16, Hand, i8, usize)], scale: i16) -> (i16, Hand, i8) {
+fn vote_threads(results: &[(i16, Hand, i8)], scale: i16) -> (i16, Hand, i8) {
     let min_score = results.iter().map(|r| r.0).min().unwrap() as i64;
     let mut votes: Vec<(Hand, i64)> = Vec::new();
-    for &(score, hand, depth, _) in results {
+    for &(score, hand, depth) in results {
         let weight = (score as i64 - min_score + scale as i64) * depth as i64;
         match votes.iter_mut().find(|v| v.0 == hand) {
             Some(v) => v.1 += weight,
@@ -1095,7 +1277,7 @@ fn vote_threads(results: &[(i16, Hand, i8, usize)], scale: i16) -> (i16, Hand, i
         }
     }
     let mut best: Option<(i16, Hand, i8)> = None;
-    for &(score, hand, depth, _) in results {
+    for &(score, hand, depth) in results {
         if hand == best_hand && best.is_none_or(|b| depth > b.2) {
             best = Some((score, hand, depth));
         }
@@ -1106,6 +1288,8 @@ fn vote_threads(results: &[(i16, Hand, i8, usize)], scale: i16) -> (i16, Hand, i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pattern_eval::*;
+    use crate::test_util::*;
 
     #[test]
     fn test_legacy_disables_all_techniques() {
@@ -1141,6 +1325,114 @@ mod tests {
             // 手番による評価値の偏りを打ち消すため、深さの差は偶数
             assert_eq!((depth - shallow) % 2, 0);
             assert!(probcut_sigma(depth, 30) > 0.0);
+        }
+    }
+
+    // 浅く読む手や枝刈りが無ければ、どの並列化でも、逐次の探索と同じ値になる
+    #[test]
+    fn test_ybwc_matches_serial() {
+        let evaluator = Arc::new(PatternLinearEvaluator::load(&workspace_path("table-220710")).unwrap());
+        let full_width = MidgameParams {
+            probcut: false,
+            lmr_move_count: 0,
+            reduce_margin1: 1000.0,
+            reduce_margin2: 1000.0,
+            reduce_margin3: 1000.0,
+            split_min_depth: 4,
+            ..Default::default()
+        };
+        let search = |board: Board, team_size: usize, threads: usize, depth: i32| {
+            let searcher = Searcher {
+                evaluator: evaluator.clone(),
+                cache: Arc::new(EvalCacheTable::new(256, 1024)),
+                timer: None,
+                node_count: 0,
+                cache_generation: 0,
+                params: MidgameParams {
+                    smp_team_size: team_size,
+                    split_eager: threads % 3,
+                    ..full_width.clone()
+                },
+                history: Default::default(),
+                reduce_shallow: false,
+                parallel: None,
+            };
+            think_parallel_to_depth(
+                &searcher,
+                board,
+                evaluator.score_min(),
+                evaluator.score_max(),
+                false,
+                threads,
+                depth,
+            )
+        };
+        let mut board = Board::initial_state();
+        for i in 0..24 {
+            let moves: Vec<_> = board.next_iter().collect();
+            if moves.is_empty() {
+                board = board.pass_unchecked();
+                continue;
+            }
+            if i >= 6 {
+                let serial = search(board, 1, 1, 8);
+                for threads in [2, 4, 6] {
+                    let parallel = search(board, 0, threads, 8);
+                    assert_eq!(serial.0, parallel.0, "value differs at move {i}");
+                    // 返した手が、その値を実現する手である
+                    let next = board.play_hand(parallel.1).unwrap();
+                    if next.mobility_bits() != 0 {
+                        assert_eq!(
+                            -search(next, 1, 1, 7).0,
+                            parallel.0,
+                            "wrong move at move {i}"
+                        );
+                    }
+                }
+            }
+            board = moves[(i * 7 + 3) % moves.len()].0;
+        }
+    }
+
+    // 時間切れやスレッド数の端数があっても、合法手を返して終わる
+    #[test]
+    fn test_parallel_modes_with_timer() {
+        let evaluator = Arc::new(PatternLinearEvaluator::load(&workspace_path("table-220710")).unwrap());
+        let mut board = Board::initial_state();
+        for i in 0..30 {
+            let Some((next, _)) = board.next_iter().nth(i % 2).or(board.next_iter().next()) else {
+                board = board.pass_unchecked();
+                continue;
+            };
+            for (threads, team_size) in [(8, 0), (8, 1), (8, 4), (7, 3), (1, 0)] {
+                let searcher = Searcher {
+                    evaluator: evaluator.clone(),
+                    cache: Arc::new(EvalCacheTable::new(64, 1024)),
+                    timer: Some(Timer {
+                        period: Instant::now(),
+                        time_limit: 10,
+                    }),
+                    node_count: 0,
+                    cache_generation: 0,
+                    params: MidgameParams {
+                        smp_team_size: team_size,
+                        ..Default::default()
+                    },
+                    history: Default::default(),
+                    reduce_shallow: false,
+                    parallel: None,
+                };
+                let (_, hand, _, _) = think_parallel_with_threads(
+                    &searcher,
+                    board,
+                    evaluator.score_min(),
+                    evaluator.score_max(),
+                    false,
+                    threads,
+                );
+                assert!(board.play_hand(hand).is_some());
+            }
+            board = next;
         }
     }
 }

@@ -194,6 +194,7 @@ fn search<Eval: Evaluator>(
             params: MidgameParams::default(),
             history: Default::default(),
             reduce_shallow: false,
+            parallel: None,
         };
         let (_score, hand, _depth, _node_count) = think_parallel(
             &searcher,

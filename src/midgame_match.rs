@@ -27,6 +27,7 @@ fn new_searcher(evaluator: &Arc<AnyEvaluator>, params: MidgameParams, buckets: u
         params,
         history: Default::default(),
         reduce_shallow: false,
+        parallel: None,
     }
 }
 

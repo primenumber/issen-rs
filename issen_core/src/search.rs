@@ -192,6 +192,7 @@ fn make_ordering_searcher<Eval: Evaluator>(
         params: MidgameParams::legacy(),
         history: Default::default(),
         reduce_shallow: true,
+        parallel: None,
     }
 }
 
