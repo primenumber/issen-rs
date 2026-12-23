@@ -31,6 +31,7 @@ pub(crate) fn new_searcher(
         params,
         history: Default::default(),
         reduce_shallow: false,
+        parallel: None,
     }
 }
 
