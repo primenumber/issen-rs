@@ -237,6 +237,16 @@ pub struct Searcher<Eval: Evaluator> {
     pub reduce_shallow: bool,
 }
 
+// 2 番目以降の手の扱い
+enum LateMove {
+    // この手と、これより後ろの手は読まない
+    Stop,
+    // 読まずに、この値（α 以下）とみなす
+    Prune(i16),
+    // null window で、この深さまで読む
+    Search(i32),
+}
+
 impl<Eval: Evaluator> Clone for Searcher<Eval> {
     fn clone(&self) -> Self {
         Searcher::<Eval> {
@@ -444,50 +454,14 @@ impl<Eval: Evaluator> Searcher<Eval> {
                     .0;
                 best = Some(pos);
             } else {
-                let depth_plies = depth / DEPTH_SCALE;
-                let null_window = !pv_node;
-                // late move pruning: 浅い局面では、後ろの方の手を読まない
-                if self.params.lmp_count > 0
-                    && null_window
-                    && depth_plies <= self.params.lmp_max_depth
-                    && i >= self.params.lmp_count + depth_plies as usize
-                {
-                    break;
-                }
-                // futility pruning: 評価値が α より十分低い手は読まない
-                if self.params.futility_margin > 0.0 && null_window && depth_plies <= self.params.futility_max_depth {
-                    let futility = -eval_score as i32 + (self.params.futility_margin * scale) as i32 * depth_plies;
-                    if futility <= alpha as i32 {
-                        res = res.max(futility as i16);
+                let next_depth = match self.late_move(i, eval_score, alpha, depth, pv_node, cut_node) {
+                    LateMove::Stop => break,
+                    LateMove::Prune(v) => {
+                        res = res.max(v);
                         continue;
                     }
-                }
-                let gap = alpha as i32 + eval_score as i32;
-                let reduce = if gap > (self.params.reduce_margin3 * scale) as i32 {
-                    4 * DEPTH_SCALE
-                } else if gap > (self.params.reduce_margin2 * scale) as i32 {
-                    3 * DEPTH_SCALE
-                } else if gap > (self.params.reduce_margin1 * scale) as i32 {
-                    2 * DEPTH_SCALE
-                } else {
-                    DEPTH_SCALE
+                    LateMove::Search(next_depth) => next_depth,
                 };
-                // 後ろの手ほど良い手である見込みが小さいので、さらに浅く読む
-                let mut reduce = reduce;
-                if self.params.lmr_log_divisor > 0.0 {
-                    let extra =
-                        ((depth / DEPTH_SCALE) as f32).ln() * ((i + 1) as f32).ln() / self.params.lmr_log_divisor;
-                    reduce += extra as i32 * DEPTH_SCALE;
-                } else if self.params.lmr_move_count > 0 && i >= self.params.lmr_move_count {
-                    reduce += DEPTH_SCALE;
-                }
-                if self.params.cut_node_reduction && cut_node {
-                    reduce += DEPTH_SCALE;
-                }
-                if self.params.lmr_pv_less && pv_node {
-                    reduce = max(DEPTH_SCALE, reduce - DEPTH_SCALE);
-                }
-                let next_depth = max((2 * DEPTH_SCALE).min(depth - DEPTH_SCALE), depth - reduce);
                 // null window で探索する子局面は、PV ノードからなら cut node、そうでなければ親と逆
                 let child_cut = pv_node || !cut_node;
                 let tmp = -self
@@ -532,6 +506,56 @@ impl<Eval: Evaluator> Searcher<Eval> {
             }
         }
         Some((res, best.unwrap()))
+    }
+
+    // 2 番目以降の手（i 番目、子局面の評価値が eval_score）を読むか、読むならどの深さまで読むかを決める
+    fn late_move(&self, i: usize, eval_score: i16, alpha: i16, depth: i32, pv_node: bool, cut_node: bool) -> LateMove {
+        let scale = self.evaluator.score_scale() as f32;
+        let depth_plies = depth / DEPTH_SCALE;
+        let null_window = !pv_node;
+        // late move pruning: 浅い局面では、後ろの方の手を読まない
+        if self.params.lmp_count > 0
+            && null_window
+            && depth_plies <= self.params.lmp_max_depth
+            && i >= self.params.lmp_count + depth_plies as usize
+        {
+            return LateMove::Stop;
+        }
+        // futility pruning: 評価値が α より十分低い手は読まない
+        if self.params.futility_margin > 0.0 && null_window && depth_plies <= self.params.futility_max_depth {
+            let futility = -eval_score as i32 + (self.params.futility_margin * scale) as i32 * depth_plies;
+            if futility <= alpha as i32 {
+                return LateMove::Prune(futility as i16);
+            }
+        }
+        let gap = alpha as i32 + eval_score as i32;
+        let reduce = if gap > (self.params.reduce_margin3 * scale) as i32 {
+            4 * DEPTH_SCALE
+        } else if gap > (self.params.reduce_margin2 * scale) as i32 {
+            3 * DEPTH_SCALE
+        } else if gap > (self.params.reduce_margin1 * scale) as i32 {
+            2 * DEPTH_SCALE
+        } else {
+            DEPTH_SCALE
+        };
+        // 後ろの手ほど良い手である見込みが小さいので、さらに浅く読む
+        let mut reduce = reduce;
+        if self.params.lmr_log_divisor > 0.0 {
+            let extra = ((depth / DEPTH_SCALE) as f32).ln() * ((i + 1) as f32).ln() / self.params.lmr_log_divisor;
+            reduce += extra as i32 * DEPTH_SCALE;
+        } else if self.params.lmr_move_count > 0 && i >= self.params.lmr_move_count {
+            reduce += DEPTH_SCALE;
+        }
+        if self.params.cut_node_reduction && cut_node {
+            reduce += DEPTH_SCALE;
+        }
+        if self.params.lmr_pv_less && pv_node {
+            reduce = max(DEPTH_SCALE, reduce - DEPTH_SCALE);
+        }
+        LateMove::Search(max(
+            (2 * DEPTH_SCALE).min(depth - DEPTH_SCALE),
+            depth - reduce,
+        ))
     }
 
     // βカットを起こした手の history を増やし、その前に読んだ手の history を減らす
