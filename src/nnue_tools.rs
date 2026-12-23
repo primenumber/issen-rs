@@ -112,9 +112,9 @@ pub fn eval_rmse(matches: &ArgMatches) {
         (44, 56),
         (57, 64),
     ];
-    println!("stones      count   RMSE    MAE");
+    println!("stones      count   RMSE    MAE   mean");
     for &(lo, hi) in ranges.iter() {
-        let (mut se, mut ae, mut n) = (0.0, 0.0, 0usize);
+        let (mut se, mut ae, mut sum, mut n) = (0.0, 0.0, 0.0, 0usize);
         for (&(board, score), &v) in dataset.iter().zip(values.iter()) {
             let stones = popcnt(board.player | board.opponent);
             if stones < lo || stones > hi {
@@ -123,13 +123,15 @@ pub fn eval_rmse(matches: &ArgMatches) {
             let diff = v as f64 / scale - score as f64;
             se += diff * diff;
             ae += diff.abs();
+            sum += diff;
             n += 1;
         }
         if n > 0 {
             println!(
-                "{lo:2}-{hi:2} {n:10} {:6.3} {:6.3}",
+                "{lo:2}-{hi:2} {n:10} {:6.3} {:6.3} {:+6.3}",
                 (se / n as f64).sqrt(),
-                ae / n as f64
+                ae / n as f64,
+                sum / n as f64
             );
         }
     }
