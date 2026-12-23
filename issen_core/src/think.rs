@@ -37,8 +37,12 @@ pub struct MidgameParams {
     pub probcut: bool,
     /// ProbCut を試す最小の深さ（手数）
     pub probcut_min_depth: i32,
-    /// ProbCut の閾値。浅い探索の値が窓から（この値 × 標準偏差）以上離れていたら枝刈りする
+    /// 値が β 以上と予想して枝刈りする側の、ProbCut の閾値。
+    /// 浅い探索の値が窓から（この値 × 標準偏差）以上離れていたら枝刈りする
     pub probcut_t: f32,
+    /// 値が α 以下と予想して枝刈りする側の、ProbCut の閾値。
+    /// こちらの側のほうが枝刈りの間違いが多いので、大きめにする
+    pub probcut_t_low: f32,
     /// ProbCut の標準偏差を、この値（石数）だけ底上げする
     pub probcut_sigma_offset: f32,
     /// ルートで aspiration window を使う
@@ -114,7 +118,8 @@ impl Default for MidgameParams {
         MidgameParams {
             probcut: true,
             probcut_min_depth: 2,
-            probcut_t: 0.887,
+            probcut_t: 0.65,
+            probcut_t_low: 1.8,
             probcut_sigma_offset: -0.13,
             aspiration: true,
             aspiration_delta: 2,
@@ -693,8 +698,13 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let shallow = probcut_shallow_depth(depth_plies);
         let scale = self.evaluator.score_scale() as f32;
         let sigma = (probcut_sigma(depth_plies, popcnt(board.empty())) + self.params.probcut_sigma_offset) * scale;
-        let margin = ((self.params.probcut_t * sigma) as i16).max(1);
         let static_eval = self.evaluator.eval(board);
+        let t = if static_eval <= alpha {
+            self.params.probcut_t_low
+        } else {
+            self.params.probcut_t
+        };
+        let margin = ((t * sigma) as i16).max(1);
         // 評価値が窓のどちら側にあるかで、試す向きを決める
         if static_eval >= beta {
             let bound = beta.saturating_add(margin);

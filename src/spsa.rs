@@ -67,6 +67,7 @@ const fn flag(name: &'static str) -> Spec {
 const SPECS: &[Spec] = &[
     flag("probcut"),
     real("probcut_t", 0.3, 2.5, 0.15),
+    real("probcut_t_low", 0.3, 4.0, 0.3),
     real("probcut_sigma_offset", -1.5, 2.0, 0.25),
     int("probcut_min_depth", 2.0, 6.0, 1.0),
     flag("probcut_store_tt"),
@@ -104,6 +105,7 @@ fn initial_value(params: &MidgameParams, name: &str) -> f64 {
     match name {
         "probcut" => b(params.probcut),
         "probcut_t" => params.probcut_t as f64,
+        "probcut_t_low" => params.probcut_t_low as f64,
         "probcut_sigma_offset" => params.probcut_sigma_offset as f64,
         "probcut_min_depth" => params.probcut_min_depth as f64,
         "probcut_store_tt" => b(params.probcut_store_tt),
@@ -162,6 +164,7 @@ fn build_params(theta: &[f64], u: &[f64]) -> MidgameParams {
     let mut p = MidgameParams::default();
     p.probcut = on("probcut");
     p.probcut_t = get("probcut_t") as f32;
+    p.probcut_t_low = get("probcut_t_low") as f32;
     p.probcut_sigma_offset = get("probcut_sigma_offset") as f32;
     p.probcut_min_depth = get("probcut_min_depth") as i32;
     p.probcut_store_tt = on("probcut_store_tt");
@@ -235,6 +238,7 @@ fn params_to_arg(p: &MidgameParams) -> String {
     field!(
         probcut,
         probcut_t,
+        probcut_t_low,
         probcut_sigma_offset,
         probcut_min_depth,
         probcut_store_tt,
