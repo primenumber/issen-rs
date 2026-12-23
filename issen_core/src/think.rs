@@ -72,7 +72,7 @@ pub struct MidgameParams {
     /// false なら全スレッドが同じ深さを順に探索する
     pub smp_skip_depths: bool,
     /// 並列探索のスレッドを、この数ずつの組に分ける。組の中は YBWC で1つの木を分担し、
-    /// 組どうしは lazy SMP（置換表だけを共有）で並列に探索する。
+    /// 組どうしは lazy SMP（それぞれが反復深化を行い、置換表を共有する）で並列に探索する。
     /// 1 なら全スレッドが別々の組（純粋な lazy SMP）、0 なら全スレッドで1つの組（純粋な YBWC）
     pub smp_team_size: usize,
     /// YBWC で分割する局面の最小の深さ（手数。4 より小さい値は 4 とみなす）
@@ -81,8 +81,12 @@ pub struct MidgameParams {
     /// ほかに仕事が無いスレッドだけが手伝う
     pub split_cut_wait: usize,
     /// YBWC で、長男を読み終えるのを待たずに分割する局面。0 なら無し、1 なら全部の手を読む見込みの局面
-    /// （all node）、2 ならβカットが起きると見込まれる局面（cut node）も。PV の局面では常に長男を待つ
+    /// （all node）、2 ならβカットが起きると見込まれる局面（cut node）も。PV の局面は split_pv で決まる
     pub split_eager: usize,
+    /// YBWC で、PV の局面の弟の手を、前の反復で求めた値を見積もりにして、長男と並行に読む
+    pub split_pv: bool,
+    /// 組が複数あるとき、自分の組に仕事が無いスレッドが、ほかの組の分割点も手伝う
+    pub smp_share: bool,
     /// 評価値の差で浅く読む量を決める閾値（石数）。子局面の評価値が α よりこれだけ低いと、
     /// それぞれ 2・3・4 手浅く読む
     pub reduce_margin1: f32,
@@ -129,6 +133,8 @@ impl Default for MidgameParams {
             split_min_depth: 8,
             split_cut_wait: 0,
             split_eager: 1,
+            split_pv: true,
+            smp_share: true,
             reduce_margin1: 2.94,
             reduce_margin2: 4.96,
             reduce_margin3: 8.01,
@@ -414,6 +420,8 @@ impl<Eval: Evaluator> Searcher<Eval> {
         old_best: Option<Hand>,
         depth: i32,
         cut_node: bool,
+        // PV の局面の値の見積もり
+        estimate: Option<i16>,
     ) -> Option<(i16, Hand)> {
         const MAX_NEXT_COUNT: usize = 32;
         let use_eval_depth = if self.reduce_shallow { 2 } else { 4 };
@@ -466,7 +474,22 @@ impl<Eval: Evaluator> Searcher<Eval> {
         // null window の局面では長男を読んでも α は変わらないので、長男を待たずに分割できる
         // （カットされる見込みの局面では、長男でカットされたら弟を読んだ分が無駄になる）
         if !pv_node && self.params.split_eager > cut_node as usize && self.should_split(v.len(), depth) {
-            return self.split_inner(&v, (alpha, beta), depth, res, 0, pv_node, cut_node);
+            return self.split_inner(&v, (alpha, beta), depth, res, 0, pv_node, cut_node, None);
+        }
+        if pv_node
+            && let Some(estimate) = self.split_estimate(estimate, alpha, beta)
+            && self.should_split(v.len(), depth)
+        {
+            return self.split_inner(
+                &v,
+                (alpha, beta),
+                depth,
+                res,
+                0,
+                pv_node,
+                cut_node,
+                Some(estimate),
+            );
         }
         for (i, &(next, pos, _, eval_score)) in v.iter().enumerate() {
             if i == 0 {
@@ -520,7 +543,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
             }
             if i == 0 && self.should_split(v.len() - 1, depth) {
                 // 長男を読み終えたので、残りの手は組のスレッドで分担する
-                return self.split_inner(&v, (alpha, beta), depth, res, 1, pv_node, cut_node);
+                return self.split_inner(&v, (alpha, beta), depth, res, 1, pv_node, cut_node, None);
             }
         }
         if v.is_empty() {
@@ -541,6 +564,14 @@ impl<Eval: Evaluator> Searcher<Eval> {
         Some((res, best.unwrap()))
     }
 
+    // PV の局面で弟の手を長男と並行に読むときの、値の見積もり。窓の外なら並行には読まない
+    fn split_estimate(&self, estimate: Option<i16>, alpha: i16, beta: i16) -> Option<i16> {
+        if !self.params.split_pv {
+            return None;
+        }
+        estimate.filter(|&v| alpha < v && v < beta - 1)
+    }
+
     // think_impl の局面の手 v のうち start 番目以降を、組のスレッドで分担して読む
     #[allow(clippy::too_many_arguments)]
     fn split_inner(
@@ -552,27 +583,29 @@ impl<Eval: Evaluator> Searcher<Eval> {
         start: usize,
         pv_node: bool,
         cut_node: bool,
+        estimate: Option<i16>,
     ) -> Option<(i16, Hand)> {
         let moves = v
             .iter()
             .map(|&(board, _, _, eval_score)| SplitMove { board, eval_score })
             .collect();
-        let split = self.search_split(
-            moves,
-            SplitArgs {
-                kind: SplitKind::Inner { pv_node, cut_node },
-                alpha,
-                beta,
-                depth,
-                res,
-                start,
-                wait: if cut_node {
-                    self.params.split_cut_wait
-                } else {
-                    0
-                },
+        let args = SplitArgs {
+            kind: SplitKind::Inner { pv_node, cut_node },
+            alpha,
+            beta,
+            depth,
+            res,
+            start,
+            wait: if cut_node {
+                self.params.split_cut_wait
+            } else {
+                0
             },
-        );
+        };
+        let split = match estimate {
+            Some(estimate) => self.search_split_pv(moves, args, estimate),
+            None => self.search_split(moves, args),
+        };
         if !split.complete {
             return None;
         }
@@ -765,9 +798,13 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 return None;
             }
             let min_cache_depth = 4 * DEPTH_SCALE;
+            let mut estimate = None;
             let (lower, upper, old_best) = if depth >= min_cache_depth {
                 match self.cache.get(board) {
                     Some(entry) => {
+                        if entry.lower == entry.upper {
+                            estimate = Some(entry.lower);
+                        }
                         if entry.depth >= depth {
                             (entry.lower, entry.upper, entry.best.unpack())
                         } else {
@@ -822,7 +859,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 depth
             };
             let (res, best) = self.think_impl(
-                board, new_alpha, new_beta, passed, old_best, depth, cut_node,
+                board, new_alpha, new_beta, passed, old_best, depth, cut_node, estimate,
             )?;
             if depth >= min_cache_depth {
                 let range = if res <= new_alpha {
@@ -883,7 +920,20 @@ impl<Eval: Evaluator> Searcher<Eval> {
 
     // ルート局面の探索。root_moves の手を順に PVS で探索し、最善手を先頭に移す。
     // 時間切れのときは、探索を終えた範囲で先頭の手より良いと分かった手があれば、それを Aborted に入れて返す
-    fn search_root(&mut self, root_moves: &mut [RootMove], alpha: i16, beta: i16, depth: i32) -> RootSearchResult {
+    fn search_root(
+        &mut self,
+        root_moves: &mut [RootMove],
+        alpha: i16,
+        beta: i16,
+        depth: i32,
+        // 値の見積もり
+        estimate: Option<i16>,
+    ) -> RootSearchResult {
+        if let Some(estimate) = self.split_estimate(estimate, alpha, beta)
+            && self.should_split(root_moves.len(), depth)
+        {
+            return self.split_root(root_moves, alpha, beta, depth, None, Some(estimate));
+        }
         let mut current_alpha = alpha;
         let mut best_score = self.evaluator.score_min() - 1;
         let mut best_index = 0;
@@ -944,37 +994,57 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 break;
             }
             if i == 0 && self.should_split(root_moves.len() - 1, depth) {
-                let moves = root_moves
-                    .iter()
-                    .map(|m| SplitMove {
-                        board: m.board,
-                        eval_score: 0,
-                    })
-                    .collect();
-                let args = SplitArgs {
-                    kind: SplitKind::Root,
-                    alpha: current_alpha,
-                    beta,
-                    depth,
-                    res: score,
-                    start: 1,
-                    wait: 0,
-                };
-                let split = self.search_split(moves, args);
-                if !split.complete {
-                    let partial = (first_ok && split.best != 0).then(|| (split.res, root_moves[split.best].hand));
-                    return RootSearchResult::Aborted(partial);
-                }
-                for (m, score) in root_moves.iter_mut().zip(split.scores) {
-                    if let Some(score) = score {
-                        m.score = score;
-                    }
-                }
-                best_score = split.res;
-                best_index = split.best;
-                break;
+                return self.split_root(root_moves, alpha, beta, depth, Some(score), None);
             }
         }
+        Self::finish_root(root_moves, best_score, best_index)
+    }
+
+    // ルートの手を組のスレッドで分担して読む。eldest は、読み終えていれば長男の値
+    fn split_root(
+        &mut self,
+        root_moves: &mut [RootMove],
+        alpha: i16,
+        beta: i16,
+        depth: i32,
+        eldest: Option<i16>,
+        estimate: Option<i16>,
+    ) -> RootSearchResult {
+        let moves = root_moves
+            .iter()
+            .map(|m| SplitMove {
+                board: m.board,
+                eval_score: 0,
+            })
+            .collect();
+        let args = SplitArgs {
+            kind: SplitKind::Root,
+            alpha: eldest.map_or(alpha, |v| alpha.max(v)),
+            beta,
+            depth,
+            res: eldest.unwrap_or(self.evaluator.score_min() - 1),
+            start: 1,
+            wait: 0,
+        };
+        let split = match estimate {
+            Some(estimate) => self.search_split_pv(moves, args, estimate),
+            None => self.search_split(moves, args),
+        };
+        if !split.complete {
+            // 先頭の手の値が窓の中と分かっていて、それより良い手があれば使う
+            let first_ok = eldest.or(split.scores[0]).is_some_and(|v| v > alpha);
+            let partial = (first_ok && split.best != 0).then(|| (split.res, root_moves[split.best].hand));
+            return RootSearchResult::Aborted(partial);
+        }
+        for (m, score) in root_moves.iter_mut().zip(split.scores) {
+            if let Some(score) = score {
+                m.score = score;
+            }
+        }
+        Self::finish_root(root_moves, split.res, split.best)
+    }
+
+    fn finish_root(root_moves: &mut [RootMove], best_score: i16, best_index: usize) -> RootSearchResult {
         // 最善手を先頭に、残りは前の値の順に並べる
         root_moves[..=best_index].rotate_right(1);
         root_moves[1..].sort_by(|a, b| b.score.cmp(&a.score));
@@ -1010,7 +1080,8 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let max_depth = 60;
         let mut current_depth = min_depth;
         // 最初の深さは時間切れにならない（時間を見るのは深さ 9 以上）
-        let (mut score, mut hand) = match self.search_root(&mut root_moves, alpha, beta, min_depth * DEPTH_SCALE) {
+        let (mut score, mut hand) = match self.search_root(&mut root_moves, alpha, beta, min_depth * DEPTH_SCALE, None)
+        {
             RootSearchResult::Complete(score, hand) => (score, hand),
             RootSearchResult::Aborted(_) => panic!("the first iteration must not be aborted"),
         };
@@ -1044,7 +1115,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 (alpha, beta)
             };
             loop {
-                match self.search_root(&mut root_moves, a, b, depth * DEPTH_SCALE) {
+                match self.search_root(&mut root_moves, a, b, depth * DEPTH_SCALE, Some(center)) {
                     RootSearchResult::Complete(s, h) => {
                         if s <= a && a > alpha {
                             // fail low: 下に広げる。上端は今の値の少し上まで縮める
@@ -1212,28 +1283,35 @@ fn think_parallel_impl<Eval: Evaluator>(
         size => size.min(threads),
     };
     let stop = Arc::new(AtomicBool::new(false));
-    // 割り切れないときは、最後の組が小さくなる
+    // 組どうしで手伝うなら全スレッドで1つの置き場を、そうでなければ組ごとの置き場を使う。
+    // スレッド数が割り切れないときは、最後の組が小さくなる
+    let share_size = if searcher.params.smp_share {
+        threads
+    } else {
+        team_size
+    };
     let teams: Vec<Arc<Team>> = (0..threads)
-        .step_by(team_size)
-        .map(|start| Team::new(team_size.min(threads - start), stop.clone()))
+        .step_by(share_size)
+        .map(|start| Team::new(share_size.min(threads - start), team_size, stop.clone()))
         .collect();
     thread::scope(|s| {
         let mut handles = Vec::new();
         for i in 0..threads {
-            let team = &teams[i / team_size];
+            let team = &teams[i / share_size];
             handles.push(s.spawn(move || {
                 let mut ctx = searcher.clone();
                 if team_size > 1 || target_depth.is_some() {
-                    ctx.join_team(team.clone(), i % team_size, target_depth);
+                    ctx.join_team(team.clone(), i % share_size, target_depth);
                 }
+                let mut result = None;
                 if i % team_size == 0 {
-                    let (score, hand, depth) = ctx.iterative_think(board, alpha, beta, passed, 3, i / team_size);
+                    result = Some(ctx.iterative_think(board, alpha, beta, passed, 3, i / team_size));
                     team.finish();
-                    (Some((score, hand, depth)), ctx.node_count)
-                } else {
-                    ctx.help_team();
-                    (None, ctx.node_count)
                 }
+                if team_size > 1 {
+                    ctx.help_team();
+                }
+                (result, ctx.node_count)
             }));
         }
         let all: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -1341,6 +1419,8 @@ mod tests {
             reduce_margin2: 1000.0,
             reduce_margin3: 1000.0,
             split_min_depth: 4,
+            // 目標より深い反復の結果が、置換表を通して混ざらないようにする
+            smp_skip_depths: false,
             ..Default::default()
         };
         let search = |board: Board, team_size: usize, threads: usize, depth: i32| {
@@ -1352,7 +1432,9 @@ mod tests {
                 cache_generation: 0,
                 params: MidgameParams {
                     smp_team_size: team_size,
-                    split_eager: threads % 3,
+                    split_eager: threads / 2 % 3,
+                    split_pv: threads % 4 != 0,
+                    smp_share: threads != 6,
                     ..full_width.clone()
                 },
                 history: Default::default(),
@@ -1378,16 +1460,19 @@ mod tests {
             }
             if i >= 6 {
                 let serial = search(board, 1, 1, 8);
-                for threads in [2, 4, 6] {
-                    let parallel = search(board, 0, threads, 8);
-                    assert_eq!(serial.0, parallel.0, "value differs at move {i}");
+                for (threads, team_size) in [(2, 0), (4, 0), (5, 0), (6, 0), (6, 3), (7, 3)] {
+                    let parallel = search(board, team_size, threads, 8);
+                    assert_eq!(
+                        serial.0, parallel.0,
+                        "value differs at move {i} ({threads} threads, team {team_size})"
+                    );
                     // 返した手が、その値を実現する手である
                     let next = board.play_hand(parallel.1).unwrap();
                     if next.mobility_bits() != 0 {
                         assert_eq!(
                             -search(next, 1, 1, 7).0,
                             parallel.0,
-                            "wrong move at move {i}"
+                            "wrong move at move {i} ({threads} threads, team {team_size})"
                         );
                     }
                 }
