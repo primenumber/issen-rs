@@ -304,7 +304,7 @@ fn test_parity_and_pass() {
 // 重みは git で管理していないので、無ければ何もしない
 #[test]
 fn test_symmetry() {
-    let dir = crate::test_util::workspace_path("nnue-261221");
+    let dir = crate::test_util::workspace_path(crate::setup::DEFAULT_MIDGAME_EVAL);
     let Some(evaluator) = NnueEvaluator::load(Path::new(&dir)) else {
         return;
     };

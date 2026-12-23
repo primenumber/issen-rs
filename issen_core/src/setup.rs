@@ -105,6 +105,15 @@ impl SolverConfig {
     }
 }
 
+/// 中盤探索（対局、棋譜や定石の生成、計測）に使う既定の評価関数（NNUE）のディレクトリ。
+/// 完全読みだけのときの既定は `SolverConfig::eval_table`（手の並べ替えには、軽いパターン評価で足りる）
+pub const DEFAULT_MIDGAME_EVAL: &str = "nnue-dev-261224";
+
+/// 作業ディレクトリ直下の `DEFAULT_MIDGAME_EVAL` を読み込んで、中盤探索と完全読みの両方に使う `SolveObj` を作る
+pub fn setup_midgame() -> SolveObj<AnyEvaluator> {
+    setup_with_table(Path::new(DEFAULT_MIDGAME_EVAL))
+}
+
 /// 作業ディレクトリ直下の `table-220710` を読み込んで、デフォルトの設定で `SolveObj` を作る
 pub fn setup_default() -> SolveObj<AnyEvaluator> {
     setup_with_config(&SolverConfig::default())

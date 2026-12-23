@@ -14,6 +14,10 @@ pub enum AnyEvaluator {
 
 impl AnyEvaluator {
     pub fn load(path: &Path) -> Option<Self> {
+        if !path.exists() {
+            eprintln!("evaluator directory not found: {}", path.display());
+            return None;
+        }
         if path.join("nnue.json").exists() {
             Some(AnyEvaluator::Nnue(NnueEvaluator::load(path)?))
         } else {

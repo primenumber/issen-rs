@@ -255,7 +255,7 @@ fn play_with_book<Eval: Evaluator>(
 
 fn grow_book(in_book_path: &Path, out_book_path: &Path, repeat: usize) -> Result<()> {
     let book = Arc::new(Mutex::new(Book::import(in_book_path)?));
-    let solve_obj = setup_default();
+    let solve_obj = setup_midgame();
     //solve_obj.params.parallel_empties_limit = 64;
     let sub_solver = Arc::new(SubSolver::new(&[]));
     for i in 0..repeat {

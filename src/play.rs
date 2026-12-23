@@ -22,7 +22,7 @@ use std::time::Instant;
 pub fn play(matches: &ArgMatches) -> Board {
     let player_turn = matches.get_one::<String>("player").unwrap() == "B";
 
-    let mut solve_obj = setup_default();
+    let mut solve_obj = setup_midgame();
     let sub_solver = Arc::new(SubSolver::new(&[]));
 
     let mut board = BoardWithColor::initial_state();
@@ -93,7 +93,7 @@ pub fn play(matches: &ArgMatches) -> Board {
 }
 
 pub fn self_play(matches: &ArgMatches) -> Board {
-    let mut solve_obj = setup_default();
+    let mut solve_obj = setup_midgame();
     let worker_urls = matches
         .get_many("workers")
         .unwrap()
@@ -268,7 +268,7 @@ pub fn parallel_self_play(matches: &ArgMatches) {
     let out_f = File::create(output_path).unwrap();
     let mut writer = BufWriter::new(out_f);
 
-    let solve_obj = setup_default();
+    let solve_obj = setup_midgame();
     let sub_solver = Arc::new(SubSolver::new(&[]));
     let initial_board = Board {
         player: 0x0000000810000000,
@@ -300,7 +300,7 @@ macro_rules! parse_input {
 pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
     let res_cache = Arc::new(ResCacheTable::new(512, 4096));
     let eval_cache = Arc::new(EvalCacheTable::new(512, 4096));
-    let evaluator = Arc::new(AnyEvaluator::load(Path::new("table-220710")).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new(DEFAULT_MIDGAME_EVAL)).unwrap());
     let search_params = SearchParams {
         parallel_algorithm: ParallelAlgorithm::Abdada,
         ybwc_split_all: true,

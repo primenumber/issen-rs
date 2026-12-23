@@ -459,7 +459,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value("table-220710"),
+                        .default_value(DEFAULT_MIDGAME_EVAL),
                 ),
         )
         .subcommand(
@@ -474,7 +474,7 @@ fn main() {
                     .help("Search threads"))
                 .arg(Arg::new("repeat").short('r').default_value("1").value_parser(value_parser!(usize))
                     .help("Number of runs"))
-                .arg(Arg::new("table").long("table").default_value("table-220710")),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL)),
         )
         .subcommand(
             Command::new("midgame-match")
@@ -578,7 +578,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value("table-220710"),
+                        .default_value(DEFAULT_MIDGAME_EVAL),
                 )
                 .arg(
                     Arg::new("table-a")
@@ -634,7 +634,7 @@ fn main() {
                         .help("Number of games played in parallel (default: logical CPUs)"),
                 )
                 .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
-                .arg(Arg::new("table").long("table").default_value("table-220710")),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL)),
         )
         .subcommand(
             Command::new("nnue-dataset")
@@ -658,7 +658,7 @@ fn main() {
                     .help("Empties at which the score is solved exactly"))
                 .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
                 .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
-                .arg(Arg::new("table").long("table").default_value("nnue-261221"))
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL))
                 .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
         )
         .subcommand(
@@ -668,7 +668,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value("table-220710"),
+                        .default_value(DEFAULT_MIDGAME_EVAL),
                 )
                 .arg(
                     Arg::new("dump")
@@ -690,7 +690,7 @@ fn main() {
                     Arg::new("table")
                         .long("table")
                         .action(ArgAction::Append)
-                        .default_value("table-220710"),
+                        .default_value(DEFAULT_MIDGAME_EVAL),
                 ),
         )
         .subcommand(Command::new("codingame").about("Codingame player"))
