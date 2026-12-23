@@ -1,16 +1,24 @@
 // NNUE 評価関数の学習と検証のためのツール
 // - nnue-dataset: テキストのデータセット（gen-dataset の出力）を、学習スクリプト tools/nnue/train.py が読むバイナリにする
+// - nnue-deviate: 棋譜の途中の局面からランダムな手を打って外れた局面と、その探索値のデータを作る
 // - eval-rmse: データセットの石差に対する評価関数の誤差を、石数の範囲ごとに測る
 // - eval-bench: 評価関数の速度を1スレッドで測る
+use crate::midgame_match::{new_searcher, num_cpus};
+use crate::record::*;
 use clap::ArgMatches;
 use issen_core::any_eval::*;
 use issen_core::bits::*;
 use issen_core::board::*;
 use issen_core::eval::*;
+use issen_core::search::*;
+use issen_core::table::*;
+use issen_core::think::*;
+use rand::prelude::*;
 use rayon::prelude::*;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// バイナリのデータセットの1レコードの大きさ。
@@ -58,6 +66,17 @@ pub fn load_dataset(path: &Path) -> Vec<(Board, i8)> {
     }
 }
 
+fn pack_record(board: Board, score: i8) -> [u8; RECORD_SIZE] {
+    let mut r = [0u8; RECORD_SIZE];
+    r[0..8].copy_from_slice(&board.player.to_le_bytes());
+    r[8..16].copy_from_slice(&board.opponent.to_le_bytes());
+    r[16] = score as u8;
+    r[17] = popcnt(board.mobility_bits()) as u8;
+    r[18] = popcnt(board.pass_unchecked().mobility_bits()) as u8;
+    r[19] = popcnt(board.player | board.opponent) as u8;
+    r
+}
+
 pub fn nnue_dataset(matches: &ArgMatches) {
     let input_path = matches.get_one::<String>("INPUT").unwrap();
     let output_path = matches.get_one::<String>("OUTPUT").unwrap();
@@ -65,20 +84,159 @@ pub fn nnue_dataset(matches: &ArgMatches) {
     eprintln!("{} positions", dataset.len());
     let records: Vec<[u8; RECORD_SIZE]> = dataset
         .par_iter()
-        .map(|&(board, score)| {
-            let mut r = [0u8; RECORD_SIZE];
-            r[0..8].copy_from_slice(&board.player.to_le_bytes());
-            r[8..16].copy_from_slice(&board.opponent.to_le_bytes());
-            r[16] = score as u8;
-            r[17] = popcnt(board.mobility_bits()) as u8;
-            r[18] = popcnt(board.pass_unchecked().mobility_bits()) as u8;
-            r[19] = popcnt(board.player | board.opponent) as u8;
-            r
-        })
+        .map(|&(board, score)| pack_record(board, score))
         .collect();
     let mut writer = BufWriter::new(File::create(output_path).unwrap());
     for r in records.iter() {
         writer.write_all(r).unwrap();
+    }
+}
+
+// 局面の値（石差）を求める道具。スレッドごとに1つ持つ
+struct Labeler {
+    searcher: Searcher<AnyEvaluator>,
+    solve_obj: SolveObj<AnyEvaluator>,
+    depth: i32,
+    solve_empties: i8,
+}
+
+impl Labeler {
+    fn label(&mut self, board: Board) -> i8 {
+        if board.is_gameover() {
+            return board.score();
+        }
+        if popcnt(board.empty()) <= self.solve_empties {
+            return solve(
+                &mut self.solve_obj,
+                &[],
+                board,
+                (-64, 64),
+                false,
+                0,
+                Some(1),
+            )
+            .0;
+        }
+        let se = &mut self.searcher;
+        let (lo, hi) = (se.evaluator.score_min(), se.evaluator.score_max());
+        let mut values = [0i32; 2];
+        // 浅い順に読んで、置換表に手を残す。値は深さの偶奇で偏るので、最後の2つの深さの平均を使う
+        for d in (3..=self.depth + 1).filter(|d| (self.depth - d) % 2 == 0 || *d > self.depth) {
+            let (v, _) = se.think(board, lo, hi, false, d * DEPTH_SCALE).unwrap();
+            values[(d > self.depth) as usize] = v as i32;
+        }
+        let scale = 2.0 * se.evaluator.score_scale() as f64;
+        ((values[0] + values[1]) as f64 / scale)
+            .round()
+            .clamp(-64.0, 64.0) as i8
+    }
+}
+
+/// 学習データの棋譜は最善手で進めたものばかりで、悪手のあとの局面が足りない。それを補うデータを作る。
+/// 棋譜の途中の局面からランダムに 1〜3 手打った局面を、完全読みか探索の値で採点する
+pub fn nnue_deviate(matches: &ArgMatches) {
+    let input = matches.get_one::<String>("INPUT").unwrap();
+    let output = matches.get_one::<String>("OUTPUT").unwrap();
+    let start_game = *matches.get_one::<usize>("start").unwrap();
+    let games = *matches.get_one::<usize>("games").unwrap();
+    let per_game = *matches.get_one::<usize>("per-game").unwrap();
+    let depth = *matches.get_one::<i32>("depth").unwrap();
+    let solve_empties = *matches.get_one::<i8>("endgame").unwrap();
+    let seed = *matches.get_one::<u64>("seed").unwrap();
+    let load = |name: &str| Arc::new(AnyEvaluator::load(Path::new(matches.get_one::<String>(name).unwrap())).unwrap());
+    let evaluator = load("table");
+    let solve_evaluator = load("solve-table");
+    let lines: Vec<String> = BufReader::new(File::open(input).unwrap())
+        .lines()
+        .skip(start_game)
+        .take(games)
+        .map(|l| l.unwrap())
+        .collect();
+    let mut writer = BufWriter::new(
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(output)
+            .unwrap(),
+    );
+    let threads = matches
+        .get_one::<usize>("threads")
+        .copied()
+        .unwrap_or_else(num_cpus);
+    let mut labelers: Vec<Labeler> = (0..threads)
+        .map(|_| Labeler {
+            searcher: new_searcher(&evaluator, MidgameParams::default(), 64),
+            solve_obj: SolveObj::new(
+                Arc::new(ResCacheTable::new(64, 4096)),
+                Arc::new(EvalCacheTable::new(16, 4096)),
+                solve_evaluator.clone(),
+                SearchParams::default(),
+                0,
+            ),
+            depth,
+            solve_empties,
+        })
+        .collect();
+    let start = Instant::now();
+    let mut count = 0;
+    // まとまりごとに書き出す（途中で止めても、そこまでのデータが残る。続きは --start で作る）
+    const CHUNK: usize = 4096;
+    for (c, chunk) in lines.chunks(CHUNK).enumerate() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let records = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for labeler in labelers.iter_mut() {
+                s.spawn(|| {
+                    let labeler = labeler;
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(line) = chunk.get(i) else { break };
+                        let index = (start_game + c * CHUNK + i) as u64;
+                        let mut rng = SmallRng::seed_from_u64(seed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                        labeler.searcher.cache_generation += 1;
+                        labeler.solve_obj.cache_generation += 1;
+                        let record: Record = line.parse().unwrap();
+                        let boards: Vec<Board> = record
+                            .timeline()
+                            .unwrap()
+                            .iter()
+                            .map(|t| t.0)
+                            .filter(|b| b.mobility_bits() != 0 && popcnt(b.player | b.opponent) >= 12)
+                            .collect();
+                        for &from in boards.sample(&mut rng, per_game) {
+                            let deviations = match rng.random_range(0..20) {
+                                0..12 => 1,
+                                12..17 => 2,
+                                _ => 3,
+                            };
+                            let mut board = from;
+                            for _ in 0..deviations {
+                                if let Some((next, _)) = board.next_iter().choose(&mut rng) {
+                                    board = next;
+                                } else if board.pass_unchecked().mobility_bits() != 0 {
+                                    board = board.pass_unchecked();
+                                }
+                            }
+                            out.push(pack_record(board, labeler.label(board)));
+                        }
+                    }
+                    records.lock().unwrap().append(&mut out);
+                });
+            }
+        });
+        let records = records.into_inner().unwrap();
+        count += records.len();
+        for r in &records {
+            writer.write_all(r).unwrap();
+        }
+        writer.flush().unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!(
+            "{} games, {count} positions, {elapsed:.0}s ({:.0} positions/s)",
+            (c * CHUNK + chunk.len()),
+            count as f64 / elapsed
+        );
     }
 }
 

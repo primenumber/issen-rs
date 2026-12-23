@@ -643,6 +643,25 @@ fn main() {
                 .arg(arg_output_file.clone()),
         )
         .subcommand(
+            Command::new("nnue-deviate")
+                .about("Make training positions that deviate from game records by random moves")
+                .arg(arg_input_file.clone())
+                .arg(arg_output_file.clone())
+                .arg(Arg::new("start").long("start").default_value("0").value_parser(value_parser!(usize))
+                    .help("Index of the first game of the record file"))
+                .arg(Arg::new("games").short('n').default_value("1000").value_parser(value_parser!(usize)))
+                .arg(Arg::new("per-game").short('k').default_value("12").value_parser(value_parser!(usize))
+                    .help("Positions per game"))
+                .arg(Arg::new("depth").short('d').default_value("10").value_parser(value_parser!(i32))
+                    .help("Search depth of the scores (the average of this depth and the next)"))
+                .arg(Arg::new("endgame").short('e').default_value("16").value_parser(value_parser!(i8))
+                    .help("Empties at which the score is solved exactly"))
+                .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
+                .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
+                .arg(Arg::new("table").long("table").default_value("nnue-261221"))
+                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
+        )
+        .subcommand(
             Command::new("eval-rmse")
                 .about("Measure the error of an evaluator against the scores of a dataset")
                 .arg(arg_input_file.clone())
@@ -744,6 +763,9 @@ fn main() {
         }
         Some(("nnue-dataset", matches)) => {
             nnue_dataset(matches);
+        }
+        Some(("nnue-deviate", matches)) => {
+            nnue_deviate(matches);
         }
         Some(("eval-rmse", matches)) => {
             eval_rmse(matches);

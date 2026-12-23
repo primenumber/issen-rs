@@ -17,7 +17,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 // `buckets` × 1024 エントリの置換表を持つ探索器
-fn new_searcher(evaluator: &Arc<AnyEvaluator>, params: MidgameParams, buckets: usize) -> Searcher<AnyEvaluator> {
+pub(crate) fn new_searcher(
+    evaluator: &Arc<AnyEvaluator>,
+    params: MidgameParams,
+    buckets: usize,
+) -> Searcher<AnyEvaluator> {
     Searcher {
         evaluator: evaluator.clone(),
         cache: Arc::new(EvalCacheTable::new(buckets, 1024)),
