@@ -125,7 +125,7 @@ impl Default for MidgameParams {
             iir_min_depth: 0,
             thread_voting: false,
             smp_skip_depths: true,
-            smp_team_size: 1,
+            smp_team_size: 4,
             split_min_depth: 8,
             split_cut_wait: 0,
             split_eager: 1,
@@ -160,6 +160,7 @@ impl MidgameParams {
             iir_min_depth: 0,
             thread_voting: false,
             smp_skip_depths: true,
+            smp_team_size: 1,
             reduce_margin1: 3.0,
             reduce_margin2: 5.0,
             reduce_margin3: 8.0,
@@ -1299,6 +1300,7 @@ mod tests {
         assert!(!p.use_partial_iteration);
         assert!(!p.naive_ordering);
         assert_eq!(p.lmr_move_count, 0);
+        assert_eq!(p.smp_team_size, 1);
     }
 
     #[test]
