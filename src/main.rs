@@ -463,6 +463,20 @@ fn main() {
                 ),
         )
         .subcommand(
+            Command::new("midgame-speed")
+                .about("Measure the time to reach a fixed depth in the parallel midgame search")
+                .arg(Arg::new("params").short('a').action(ArgAction::Append).default_value("default")
+                    .help("MidgameParams to measure (repeatable; ratios are relative to the first one)"))
+                .arg(Arg::new("count").short('n').default_value("50").value_parser(value_parser!(usize))
+                    .help("Number of positions"))
+                .arg(Arg::new("depth").short('d').default_value("18").value_parser(value_parser!(i32)))
+                .arg(Arg::new("threads").short('t').default_value("1").value_parser(value_parser!(usize))
+                    .help("Search threads"))
+                .arg(Arg::new("repeat").short('r').default_value("1").value_parser(value_parser!(usize))
+                    .help("Number of runs"))
+                .arg(Arg::new("table").long("table").default_value("table-220710")),
+        )
+        .subcommand(
             Command::new("midgame-match")
                 .about("Play games between two midgame search settings (MidgameParams)")
                 .arg(Arg::new("a").short('a').default_value("default").help(
@@ -718,6 +732,9 @@ fn main() {
         }
         Some(("midgame-stats", matches)) => {
             midgame_stats(matches);
+        }
+        Some(("midgame-speed", matches)) => {
+            midgame_speed(matches);
         }
         Some(("midgame-match", matches)) => {
             midgame_match(matches);

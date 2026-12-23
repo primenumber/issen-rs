@@ -140,6 +140,75 @@ pub fn midgame_stats(matches: &ArgMatches) {
     }
 }
 
+/// 並列化の速さを、同じ深さに届くまでの時間で測る
+pub fn midgame_speed(matches: &ArgMatches) {
+    let count = *matches.get_one::<usize>("count").unwrap();
+    let depth = *matches.get_one::<i32>("depth").unwrap();
+    let threads = *matches.get_one::<usize>("threads").unwrap();
+    let repeat = *matches.get_one::<usize>("repeat").unwrap();
+    let table = matches.get_one::<String>("table").unwrap();
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new(table)).unwrap());
+    let mut boards = Vec::new();
+    for seed in 0.. {
+        if boards.len() == count {
+            break;
+        }
+        let mut rng = SmallRng::seed_from_u64(seed + 54321);
+        boards.extend(gen_midgame_position(&evaluator, &mut rng, 24, 50));
+    }
+    let settings: Vec<&String> = matches.get_many::<String>("params").unwrap().collect();
+    // 設定ごとの、局面ごとの時間の合計とノード数の合計
+    let mut times = vec![vec![0.0; count]; settings.len()];
+    let mut nodes = vec![0; settings.len()];
+    let mut idle = vec![0.0; settings.len()];
+    for _ in 0..repeat {
+        for (i, text) in settings.iter().enumerate() {
+            let params = MidgameParams::parse(text).unwrap();
+            let mut searcher = new_searcher(&evaluator, params, 1024);
+            MIDGAME_IDLE_NANOS.store(0, Ordering::Relaxed);
+            for (j, &board) in boards.iter().enumerate() {
+                searcher.cache_generation += 1;
+                let start = Instant::now();
+                let (_, _, _, node_count) = think_parallel_to_depth(
+                    &searcher,
+                    board,
+                    evaluator.score_min(),
+                    evaluator.score_max(),
+                    false,
+                    threads,
+                    depth,
+                );
+                times[i][j] += start.elapsed().as_secs_f64();
+                nodes[i] += node_count;
+            }
+            idle[i] += MIDGAME_IDLE_NANOS.load(Ordering::Relaxed) as f64 / 1e9;
+        }
+    }
+    let base: f64 = times[0].iter().sum();
+    println!("{count} positions, depth {depth}, {threads} threads, {repeat} runs (average per run)");
+    println!("time[s]  ratio  geomean  nodes[M]    Mnps  idle  params");
+    for (i, text) in settings.iter().enumerate() {
+        let total: f64 = times[i].iter().sum();
+        // 局面ごとの時間の比（最初の設定に対する）の幾何平均
+        let geomean = (times[i]
+            .iter()
+            .zip(&times[0])
+            .map(|(a, b)| (a / b).ln())
+            .sum::<f64>()
+            / count as f64)
+            .exp();
+        println!(
+            "{:7.2} {:6.3} {:8.3} {:9.1} {:7.1} {:4.0}%  {text}",
+            total / repeat as f64,
+            total / base,
+            geomean,
+            nodes[i] as f64 / repeat as f64 / 1e6,
+            nodes[i] as f64 / total / 1e6,
+            100.0 * idle[i] / (total * threads as f64),
+        );
+    }
+}
+
 struct Player {
     searcher: Searcher<AnyEvaluator>,
     // 勝敗読みに使う完全読みソルバー（置換表を対局の間で使い回す）
