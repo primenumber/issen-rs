@@ -88,17 +88,20 @@ def main():
     n = len(train["s"])
     steps = args.epochs * (n // args.batch)
     if args.wd:
-        opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
+        opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd, fused=True)
     else:
-        opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+        opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=True)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.05)
+    # 学習のステップだけコンパイルする（評価と保存には元の net を使う。重みは共有している）
+    fast = torch.compile(net)
     start = time.time()
     for ep in range(args.epochs):
         perm = torch.randperm(n, device=dev)
-        total = 0.0
+        # 毎ステップ CPU に読み出すと、GPU がそのつど待たされるので、GPU の上で足しておく
+        total = torch.zeros((), device=dev)
         for i in range(0, n - args.batch + 1, args.batch):
             idx = perm[i:i + args.batch]
-            loss = ((predict(net, train, idx, augment=args.views == 4) - train["s"][idx]) ** 2).mean()
+            loss = ((predict(fast, train, idx, augment=args.views == 4) - train["s"][idx]) ** 2).mean()
             opt.zero_grad(set_to_none=True)
             if args.l1:
                 # 誤差の表示には含めない
@@ -113,9 +116,9 @@ def main():
                 w[:, :net.F].clamp_(-127 / 64, 127 / 64)
                 if net.psqt:
                     w[:, net.F:].clamp_(-127 / 256, 127 / 256)
-            total += float(loss.detach())
+            total += loss.detach()
         all_, mid = rmse(net, valid)
-        print(f"epoch {ep + 1} train {math.sqrt(total / (n // args.batch)):.4f} "
+        print(f"epoch {ep + 1} train {math.sqrt(float(total) / (n // args.batch)):.4f} "
               f"valid {all_:.4f} (16-56: {mid:.4f}) {time.time() - start:.0f}s", flush=True)
         torch.save({"cfg": cfg, "state_dict": net.state_dict()}, args.out)
 
