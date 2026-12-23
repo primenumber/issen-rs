@@ -2,8 +2,9 @@
 //
 // 完全読みの YBWC（ybwc.rs）と同じ仕組みで、長男を読み終えた局面の残りの手を分割点（SplitPoint）として
 // 公開し、仕事の無いスレッドがそこから手を取って読む。違いは次のとおり。
-// - スレッドは組（Team）に分かれ、分割点は組の中だけで共有する。組が複数あるときは、それぞれの組が
-//   lazy SMP のワーカーとして反復深化を行い、組の間では置換表だけを共有する（ハイブリッド）。
+// - スレッドは組に分かれ、組ごとに1つの木を分担する。組が複数あるときは、それぞれの組が
+//   lazy SMP のワーカーとして反復深化を行う（ハイブリッド）。分割点の置き場（Team）を組ごとに分ければ
+//   組の間で共有するのは置換表だけになり、全部の組で1つにすれば、手の空いたスレッドがほかの組も手伝う。
 // - ルートに近い分割点の代わりに、残り深さの大きい分割点から手伝う。
 // - 時間切れでも探索を打ち切る。打ち切られた手がある分割点は failed にして、持ち主も None を返す。
 //
@@ -67,11 +68,17 @@ enum MoveResult {
     // 読まずに枝刈りした手の値（α 以下）。最善手にはしない
     Pruned(i16),
     Skipped,
+    // 見積もりの窓を上回ったので、長男の値が出てから読み直す（SplitState::redo に記録済み）
+    Redo,
 }
 
 struct SplitState {
     // まだ配っていない手（添字のビット集合）
     remaining: u32,
+    // 長男の値が出てから読み直す手
+    redo: u32,
+    // 長男を探索中で、弟を値の見積もりの窓で先に読んでいる（alpha は見積もりの値）
+    speculative: bool,
     alpha: i16,
     res: i16,
     best: usize,
@@ -93,6 +100,8 @@ pub(super) struct SplitPoint {
     moves: ArrayVec<SplitMove, MAX_MOVES>,
     args: SplitArgs,
     owner: usize,
+    // この木を反復深化している組の番号
+    group: usize,
     // state.cut の写し。ロックを取らずに読む
     cut: AtomicBool,
     // 配る手がもう無いことの目印
@@ -123,6 +132,20 @@ impl SplitPoint {
             st.counted = false;
             team.slots[self.owner].avail.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    // 手 bits を、配る手に加える。加えたら true（呼んだ側がロックを放してから notify する）
+    fn requeue(&self, team: &Team, st: &mut SplitState, bits: u32) -> bool {
+        if bits == 0 || st.cut {
+            return false;
+        }
+        st.remaining |= bits;
+        self.exhausted.store(false, Ordering::Relaxed);
+        if !st.counted {
+            st.counted = true;
+            team.slots[self.owner].avail.fetch_add(1, Ordering::Relaxed);
+        }
+        true
     }
 
     fn set_cut(&self, team: &Team, st: &mut SplitState) {
@@ -163,7 +186,7 @@ struct Slot {
     splits: Mutex<Vec<Arc<SplitPoint>>>,
 }
 
-/// 分割点を共有するスレッドの組
+/// 分割点の置き場を共有するスレッドの集まり
 pub(super) struct Team {
     slots: Vec<CachePadded<Slot>>,
     threads: Vec<OnceLock<Thread>>,
@@ -173,14 +196,18 @@ pub(super) struct Team {
     nparked: AtomicUsize,
     // 分割点の公開と、持ち主を起こす出来事のたびに増える
     epoch: AtomicUsize,
-    // 組の番号 0 のスレッドが反復深化を終えた
+    // 1組のスレッドの数。番号 id のスレッドは id / group_size 番の組に入る
+    group_size: usize,
+    // まだ反復深化を続けている組の数
+    active: AtomicUsize,
+    // 全部の組が反復深化を終えた
     finished: AtomicBool,
     // 全部の組に共通の、探索を終える合図
     stop: Arc<AtomicBool>,
 }
 
 impl Team {
-    pub(super) fn new(size: usize, stop: Arc<AtomicBool>) -> Arc<Team> {
+    pub(super) fn new(size: usize, group_size: usize, stop: Arc<AtomicBool>) -> Arc<Team> {
         Arc::new(Team {
             slots: (0..size)
                 .map(|_| {
@@ -194,6 +221,8 @@ impl Team {
             parked: Mutex::new(Vec::new()),
             nparked: AtomicUsize::new(0),
             epoch: AtomicUsize::new(0),
+            group_size,
+            active: AtomicUsize::new(size.div_ceil(group_size)),
             finished: AtomicBool::new(false),
             stop,
         })
@@ -216,11 +245,16 @@ impl Team {
         let mut wake = ArrayVec::<usize, MAX_MOVES>::new();
         {
             let mut parked = self.parked.lock();
-            let mut i = parked.len();
-            while i > 0 && wake.len() < count.min(MAX_MOVES) {
-                i -= 1;
-                if parked[i].1.as_ref().is_none_or(|under| sp.is_under(under)) {
-                    wake.push(parked.swap_remove(i).0);
+            // 同じ組のスレッドを先に起こし、足りなければほかの組のスレッドも起こす
+            for own in [true, false] {
+                let mut i = parked.len();
+                while i > 0 && wake.len() < count.min(MAX_MOVES) {
+                    i -= 1;
+                    if (parked[i].0 / self.group_size == sp.group) == own
+                        && parked[i].1.as_ref().is_none_or(|under| sp.is_under(under))
+                    {
+                        wake.push(parked.swap_remove(i).0);
+                    }
                 }
             }
             self.nparked.store(parked.len(), Ordering::SeqCst);
@@ -230,8 +264,11 @@ impl Team {
         }
     }
 
-    /// 組の番号 0 のスレッドが探索を終えたときに呼ぶ
+    /// 組の先頭のスレッドが反復深化を終えたときに呼ぶ
     pub(super) fn finish(&self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) > 1 {
+            return;
+        }
         self.finished.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         for id in 0..self.threads.len() {
@@ -278,11 +315,11 @@ impl Team {
     }
 
     // 公開されている分割点から手を1つ取る。under を指定したら、その分割点の下にあるものに限る
-    fn find_work(&self, under: Option<&Arc<SplitPoint>>) -> Option<(Arc<SplitPoint>, usize, i16)> {
+    fn find_work(&self, me: usize, under: Option<&Arc<SplitPoint>>) -> Option<(Arc<SplitPoint>, usize, i16)> {
         loop {
             // 残り深さの大きい分割点ほど部分木が大きく、やりとりが少なくて済む
             let mut chosen: Option<Arc<SplitPoint>> = None;
-            let mut chosen_key = (false, i32::MIN);
+            let mut chosen_key = (false, false, i32::MIN);
             for slot in self.slots.iter() {
                 if slot.avail.load(Ordering::Relaxed) == 0 {
                     continue;
@@ -292,7 +329,12 @@ impl Team {
                     if sp.exhausted.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let key = (sp.open.load(Ordering::Relaxed), sp.args.depth);
+                    // ほかの組は、自分の組に（開いた分割点の）仕事が無いときだけ手伝う
+                    let key = (
+                        sp.open.load(Ordering::Relaxed),
+                        sp.group == me / self.group_size,
+                        sp.args.depth,
+                    );
                     if chosen.is_some() && key <= chosen_key {
                         continue;
                     }
@@ -324,7 +366,7 @@ pub struct ParallelContext {
 
 impl ParallelContext {
     pub(super) fn can_split(&self) -> bool {
-        self.team.slots.len() > 1
+        self.team.group_size > 1
     }
 
     // 読んでいる手の結果がもう要らないか
@@ -354,46 +396,56 @@ impl<Eval: Evaluator> Searcher<Eval> {
     }
 
     // 分割点の手を1つ読む。打ち切られたら None
-    fn search_split_move(&mut self, sp: &SplitPoint, index: usize, alpha: i16) -> Option<MoveResult> {
+    fn search_split_move(&mut self, sp: &SplitPoint, index: usize, mut alpha: i16) -> Option<MoveResult> {
         let SplitArgs {
             kind, beta, depth, ..
         } = sp.args;
         let m = &sp.moves[index];
-        let (next_depth, child_cut) = match kind {
-            SplitKind::Root => (depth - DEPTH_SCALE, false),
-            // 長男。null window の局面だけなので、子局面は親と逆の種類になる
-            SplitKind::Inner { cut_node, .. } if index == 0 => (depth - DEPTH_SCALE, !cut_node),
-            SplitKind::Inner { pv_node, cut_node } => {
-                match self.late_move(index, m.eval_score, alpha, depth, pv_node, cut_node) {
-                    LateMove::Stop => return Some(MoveResult::Skipped),
-                    LateMove::Prune(v) => return Some(MoveResult::Pruned(v)),
-                    LateMove::Search(next_depth) => (next_depth, pv_node || !cut_node),
+        loop {
+            let (next_depth, child_cut) = match kind {
+                SplitKind::Root => (depth - DEPTH_SCALE, false),
+                // 長男。null window の局面だけなので、子局面は親と逆の種類になる
+                SplitKind::Inner { cut_node, .. } if index == 0 => (depth - DEPTH_SCALE, !cut_node),
+                SplitKind::Inner { pv_node, cut_node } => {
+                    match self.late_move(index, m.eval_score, alpha, depth, pv_node, cut_node) {
+                        LateMove::Stop => return Some(MoveResult::Skipped),
+                        LateMove::Prune(v) => return Some(MoveResult::Pruned(v)),
+                        LateMove::Search(next_depth) => (next_depth, pv_node || !cut_node),
+                    }
                 }
+            };
+            let v = -self
+                .think_node(m.board, -alpha - 1, -alpha, false, next_depth, child_cut)?
+                .0;
+            if v <= alpha || v >= beta {
+                return Some(MoveResult::Searched(v));
             }
-        };
-        let mut v = -self
-            .think_node(m.board, -alpha - 1, -alpha, false, next_depth, child_cut)?
-            .0;
-        if v > alpha && v < beta {
-            // α を上げると分かったので、正確な値を求める前にほかのスレッドへ知らせる
-            let lower = {
+            {
                 let mut st = sp.state.lock();
+                if st.speculative {
+                    st.redo |= 1 << index;
+                    return Some(MoveResult::Redo);
+                }
+                if v <= st.alpha {
+                    // 読んでいるあいだにほかのスレッドが α を上げた。新しい α を超えるかを先に確かめる
+                    alpha = st.alpha;
+                    if alpha >= beta {
+                        return None;
+                    }
+                    continue;
+                }
+                // α を上げると分かったので、正確な値を求める前にほかのスレッドへ知らせる
                 if v > st.res {
                     st.res = v;
                     st.best = index;
                 }
-                st.alpha = st.alpha.max(v);
-                st.alpha
-            };
-            if lower < beta {
-                v = v.max(
-                    -self
-                        .think_node(m.board, -beta, -lower, false, depth - DEPTH_SCALE, false)?
-                        .0,
-                );
+                st.alpha = v;
             }
+            let exact = -self
+                .think_node(m.board, -beta, -v, false, depth - DEPTH_SCALE, false)?
+                .0;
+            return Some(MoveResult::Searched(v.max(exact)));
         }
-        Some(MoveResult::Searched(v))
     }
 
     // 分割点から取った手を読んで、結果を分割点に反映する。打ち切られたら false
@@ -416,6 +468,15 @@ impl<Eval: Evaluator> Searcher<Eval> {
                         st.failed = true;
                         sp.set_cut(team, &mut st);
                     }
+                    Some(MoveResult::Redo) => {
+                        // 長男の値がもう出ていたら、すぐ配り直す
+                        if !st.speculative {
+                            let redo = std::mem::take(&mut st.redo);
+                            if sp.requeue(team, &mut st, redo) {
+                                opened = redo.count_ones() as usize;
+                            }
+                        }
+                    }
                     Some(value) => {
                         match value {
                             MoveResult::Searched(v) => {
@@ -427,7 +488,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                                 st.alpha = st.alpha.max(v);
                             }
                             MoveResult::Pruned(v) => st.res = st.res.max(v),
-                            MoveResult::Skipped => (),
+                            MoveResult::Skipped | MoveResult::Redo => (),
                         }
                         if st.res >= sp.args.beta {
                             sp.set_cut(team, &mut st);
@@ -453,24 +514,32 @@ impl<Eval: Evaluator> Searcher<Eval> {
         result.is_some()
     }
 
-    /// 局面の手のうち args.start 番目以降を、組のスレッドで分担して読む
-    pub(super) fn search_split(&mut self, moves: ArrayVec<SplitMove, MAX_MOVES>, args: SplitArgs) -> SplitResult {
+    fn new_split(
+        &self,
+        moves: ArrayVec<SplitMove, MAX_MOVES>,
+        args: SplitArgs,
+        estimate: Option<i16>,
+    ) -> Arc<SplitPoint> {
         let p = self.parallel.as_ref().unwrap();
-        let team = p.team.clone();
-        let me = p.id;
-        let parent = p.current.clone();
-        let remaining = ((1u64 << moves.len()) - 1) as u32 & !((1u32 << args.start) - 1);
-        let sp = Arc::new(SplitPoint {
-            parent,
+        let below = |n: usize| ((1u64 << n) - 1) as u32;
+        let remaining = below(moves.len()) & !below(args.start);
+        Arc::new(SplitPoint {
+            group: p
+                .current
+                .as_ref()
+                .map_or(p.id / p.team.group_size, |sp| sp.group),
+            parent: p.current.clone(),
             moves,
             args,
-            owner: me,
+            owner: p.id,
             cut: AtomicBool::new(false),
             exhausted: AtomicBool::new(false),
             open: AtomicBool::new(args.wait == 0),
             state: Mutex::new(SplitState {
                 remaining,
-                alpha: args.alpha,
+                redo: 0,
+                speculative: estimate.is_some(),
+                alpha: estimate.unwrap_or(args.alpha),
                 res: args.res,
                 best: 0,
                 running: 0,
@@ -480,8 +549,99 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 counted: false,
                 scores: [None; MAX_MOVES],
             }),
-        });
+        })
+    }
+
+    /// 局面の手のうち args.start 番目以降を、組のスレッドで分担して読む
+    pub(super) fn search_split(&mut self, moves: ArrayVec<SplitMove, MAX_MOVES>, args: SplitArgs) -> SplitResult {
+        let sp = self.new_split(moves, args, None);
+        let p = self.parallel.as_ref().unwrap();
+        p.team.register(p.id, &sp);
+        self.finish_split(sp)
+    }
+
+    /// PV の局面の手を全部読む。長男を待つあいだ仕事が無いスレッドのために、弟の手を値の見積もりの窓
+    /// (estimate, estimate + 1) で先に配る。長男の値が見積もり以上なら、見積もり以下と分かった弟はもう
+    /// 読まなくてよい。見積もりを上回った弟は、長男の値が出てから読み直す
+    pub(super) fn search_split_pv(
+        &mut self,
+        moves: ArrayVec<SplitMove, MAX_MOVES>,
+        mut args: SplitArgs,
+        estimate: i16,
+    ) -> SplitResult {
+        args.start = 1;
+        let sp = self.new_split(moves, args, Some(estimate));
+        let p = self.parallel.as_mut().unwrap();
+        let team = p.team.clone();
+        let me = p.id;
         team.register(me, &sp);
+        let previous = p.current.replace(sp.clone());
+        let eldest = self.think_node(
+            sp.moves[0].board,
+            -args.beta,
+            -args.alpha,
+            false,
+            args.depth - DEPTH_SCALE,
+            false,
+        );
+        self.parallel.as_mut().unwrap().current = previous;
+        let mut requeued = 0;
+        let mut too_high = None;
+        {
+            let mut st = sp.state.lock();
+            st.speculative = false;
+            // 弟が先にカットしたか打ち切られていたら、長男の結果は要らない
+            if !st.cut {
+                match eldest {
+                    None => {
+                        st.failed = true;
+                        sp.set_cut(&team, &mut st);
+                    }
+                    Some((v, _)) => {
+                        let v = -v;
+                        if v >= estimate {
+                            // ここまでに終わった弟の値は見積もり以下の上界なので、並んでも最善手は長男にする
+                            st.scores[0] = Some(v);
+                            st.res = v;
+                            st.best = 0;
+                            st.alpha = v;
+                            if v >= args.beta {
+                                sp.set_cut(&team, &mut st);
+                            } else {
+                                let redo = std::mem::take(&mut st.redo);
+                                if sp.requeue(&team, &mut st, redo) {
+                                    requeued = redo.count_ones() as usize;
+                                }
+                            }
+                        } else {
+                            // 見積もりが高すぎて弟の結果は使えない。長男の値からふつうに分割し直す
+                            // （弟の探索結果は置換表に残っている）
+                            sp.set_cut(&team, &mut st);
+                            too_high = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(v) = too_high {
+            team.unregister(me, &sp);
+            args.alpha = args.alpha.max(v);
+            args.res = v;
+            let mut result = self.search_split(sp.moves.clone(), args);
+            result.scores[0] = Some(v);
+            return result;
+        }
+        if requeued > 1 {
+            team.notify(&sp, requeued - 1);
+        }
+        self.finish_split(sp)
+    }
+
+    // 自分が公開した分割点の残りの手を読み、手伝っているスレッドが終わるのを待って、結果を返す
+    fn finish_split(&mut self, sp: Arc<SplitPoint>) -> SplitResult {
+        let p = self.parallel.as_ref().unwrap();
+        let team = p.team.clone();
+        let me = p.id;
         while let Some((index, alpha)) = sp.take_move(&team) {
             if !self.run_split_move(&sp, index, alpha) {
                 break;
@@ -497,7 +657,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
                 }
             }
             let idle_start = Instant::now();
-            let work = team.find_work(Some(&sp));
+            let work = team.find_work(me, Some(&sp));
             if work.is_none() {
                 team.wait(me, epoch, Some(&sp));
             }
@@ -516,7 +676,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         }
     }
 
-    /// 組の番号 1 以上のスレッドの仕事。番号 0 のスレッドが探索を終えるまで、分割点の手を読む
+    /// 反復深化をしないスレッドの仕事。どの組も反復深化を終えるまで、分割点の手を読む
     pub(super) fn help_team(&mut self) {
         let p = self.parallel.as_ref().unwrap();
         let team = p.team.clone();
@@ -524,7 +684,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
         while !team.finished.load(Ordering::SeqCst) {
             let epoch = team.epoch.load(Ordering::SeqCst);
             let idle_start = Instant::now();
-            let work = team.find_work(None);
+            let work = team.find_work(me, None);
             if work.is_none() {
                 team.wait(me, epoch, None);
             }
