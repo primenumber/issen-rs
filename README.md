@@ -20,6 +20,10 @@ $ wget https://poyo.me/reversi/table220710.tar.gz
 $ tar xf table220710.tar.gz
 ```
 
+The endgame solver (`ffobench`) and the tests need only this table.
+The subcommands that play games or use the midgame search (`play`, `self-play`, `gen-record`, `midgame-match`, ...) use the NNUE evaluator in `nnue-dev-261224/` by default.
+Its weights are not in this repository. They can be trained and exported with `tools/nnue`. The subcommands that have the `--table` option also accept `--table table-220710`.
+
 ## Build and run
 
 ```sh
