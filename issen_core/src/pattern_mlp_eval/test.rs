@@ -4,7 +4,7 @@ use std::io::Write;
 
 const SHIFTS: [i32; 3] = [7, 6, 5];
 
-// 乱数で作ったネットワーク。ファイルに書いて NnueEvaluator に読ませ、同じ重みを参照実装でも使う
+// 乱数で作ったネットワーク。ファイルに書いて PatternMlpEvaluator に読ませ、同じ重みを参照実装でも使う
 struct RandomNet {
     front: usize,
     hidden: [usize; 2],
@@ -122,7 +122,7 @@ impl RandomNet {
             "groups": self.groups,
             "instances": instances,
         });
-        std::fs::write(dir.join("nnue.json"), config.to_string()).unwrap();
+        std::fs::write(dir.join("pattern_mlp.json"), config.to_string()).unwrap();
         let mut file = File::create(dir.join("weights.bin")).unwrap();
         file.write_all(&self.rows.iter().map(|&v| v as u8).collect::<Vec<u8>>())
             .unwrap();
@@ -246,9 +246,12 @@ fn check(
     let net = RandomNet::new(
         &mut rng, front, hidden, buckets, stages, groups, screlu, extended, extended,
     );
-    let dir = std::env::temp_dir().join(format!("issen-nnue-test-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "issen-pattern-mlp-test-{}-{name}",
+        std::process::id()
+    ));
     net.write(&dir);
-    let evaluator = NnueEvaluator::load(&dir).unwrap();
+    let evaluator = PatternMlpEvaluator::load(&dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     for _ in 0..2000 {
         let board = random_board(&mut rng);
@@ -305,7 +308,7 @@ fn test_parity_and_pass() {
 #[test]
 fn test_symmetry() {
     let dir = crate::test_util::workspace_path(crate::setup::DEFAULT_MIDGAME_EVAL);
-    let Some(evaluator) = NnueEvaluator::load(Path::new(&dir)) else {
+    let Some(evaluator) = PatternMlpEvaluator::load(Path::new(&dir)) else {
         return;
     };
     let mut rng = SmallRng::seed_from_u64(8);

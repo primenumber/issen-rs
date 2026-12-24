@@ -1,7 +1,7 @@
-// NNUE 評価関数の学習と検証のためのツール
-// - nnue-dataset: テキストのデータセット（gen-dataset の出力）を、学習スクリプト tools/nnue/train.py が読むバイナリにする
-// - nnue-deviate: 棋譜の途中の局面からランダムな手を打って外れた局面と、その探索値のデータを作る
-// - nnue-relabel: 対局の結果が値のデータセットから、値を探索の値に替えたデータを作る
+// PatternMLP 評価関数の学習と検証のためのツール
+// - pattern-mlp-dataset: テキストのデータセット（gen-dataset の出力）を、学習スクリプト tools/pattern_mlp/train.py が読むバイナリにする
+// - pattern-mlp-deviate: 棋譜の途中の局面からランダムな手を打って外れた局面と、その探索値のデータを作る
+// - pattern-mlp-relabel: 対局の結果が値のデータセットから、値を探索の値に替えたデータを作る
 // - eval-rmse: データセットの石差に対する評価関数の誤差を、石数の範囲ごとに測る
 // - eval-bench: 評価関数の速度を1スレッドで測る
 use crate::midgame_match::{new_searcher, num_cpus};
@@ -78,7 +78,7 @@ fn pack_record(board: Board, score: i8) -> [u8; RECORD_SIZE] {
     r
 }
 
-pub fn nnue_dataset(matches: &ArgMatches) {
+pub fn pattern_mlp_dataset(matches: &ArgMatches) {
     let input_path = matches.get_one::<String>("INPUT").unwrap();
     let output_path = matches.get_one::<String>("OUTPUT").unwrap();
     let dataset = load_text_dataset(Path::new(input_path));
@@ -158,7 +158,7 @@ fn make_labelers(
 
 /// 学習データの棋譜は最善手で進めたものばかりで、悪手のあとの局面が足りない。それを補うデータを作る。
 /// 棋譜の途中の局面からランダムに 1〜3 手打った局面を、完全読みか探索の値で採点する
-pub fn nnue_deviate(matches: &ArgMatches) {
+pub fn pattern_mlp_deviate(matches: &ArgMatches) {
     let input = matches.get_one::<String>("INPUT").unwrap();
     let output = matches.get_one::<String>("OUTPUT").unwrap();
     let start_game = *matches.get_one::<usize>("start").unwrap();
@@ -253,7 +253,7 @@ pub fn nnue_deviate(matches: &ArgMatches) {
 
 /// 対局の結果が値になっているデータセットから局面を抜き出し、値を探索の値に替えたデータを作る。
 /// 同じ局面・同じ順の、値が元のままのデータも書き出すので、2つを混ぜた値で学習できる
-pub fn nnue_relabel(matches: &ArgMatches) {
+pub fn pattern_mlp_relabel(matches: &ArgMatches) {
     let input = matches.get_one::<String>("INPUT").unwrap();
     let create = |name: &str| BufWriter::new(File::create_new(matches.get_one::<String>(name).unwrap()).unwrap());
     let mut writer = create("OUTPUT");

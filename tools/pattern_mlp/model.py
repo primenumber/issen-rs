@@ -1,4 +1,4 @@
-"""オセロ用の NNUE 評価関数のモデル。
+"""オセロ用の PatternMLP 評価関数のモデル。
 
 入力はパターン（マスの集合）の3進インデックスで、パターンごとの埋め込み表の行を
 全部の対称形について足し合わせたもの（アキュムレータ）を clipped ReLU に通し、
@@ -107,7 +107,7 @@ class BucketLinear(nn.Module):
         return torch.bmm(self.w[bucket], x.unsqueeze(2)).squeeze(2) + self.b[bucket]
 
 
-class NNUE(nn.Module):
+class PatternMLP(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
@@ -187,7 +187,7 @@ REC = [("p", "<u8"), ("o", "<u8"), ("s", "i1"), ("pm", "u1"), ("om", "u1"), ("st
 
 
 def load(path, dev, limit=None, pass_flip=False):
-    """nnue-dataset サブコマンドの出力を読む。
+    """pattern-mlp-dataset サブコマンドの出力を読む。
     pass_flip: 手番側だけ打てない局面を、パスしたあとの局面（石差は符号を反転）に置き換える"""
     import numpy as np
     a = np.fromfile(path, dtype=np.dtype(REC), count=limit or -1)

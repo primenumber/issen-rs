@@ -4,7 +4,7 @@
 table/*
 /table-220710/
 /table220710.tar.gz
-/tools/nnue/.venv/
-/tools/nnue/runs/
-/tools/nnue/__pycache__/
-/nnue-*/
+/tools/pattern_mlp/.venv/
+/tools/pattern_mlp/runs/
+/tools/pattern_mlp/__pycache__/
+/pattern-mlp-*/

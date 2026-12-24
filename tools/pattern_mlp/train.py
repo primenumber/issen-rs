@@ -1,10 +1,10 @@
-"""NNUE 評価関数を学習する。
+"""PatternMLP 評価関数を学習する。
 
 使い方:
-  .venv/bin/python train.py --train ../../data/nnue/240505_train.bin \
-      --valid ../../data/nnue/240505_validation.bin --out model.pt
+  .venv/bin/python train.py --train ../../data/pattern_mlp/240505_train.bin \
+      --valid ../../data/pattern_mlp/240505_validation.bin --out model.pt
 
-データは `issen-rs nnue-dataset` で作ったバイナリ（局面と最終石差）。
+データは `issen-rs pattern-mlp-dataset` で作ったバイナリ（局面と最終石差）。
 """
 import argparse
 import math
@@ -12,7 +12,7 @@ import time
 
 import torch
 
-from model import NNUE, load, predict
+from model import PatternMLP, load, predict
 
 
 def rmse(net, data):
@@ -81,7 +81,7 @@ def main():
     if args.min_stones:
         keep = train["st"] >= args.min_stones
         train = {k: v[keep] for k, v in train.items()}
-    net = NNUE(cfg).to(dev)
+    net = PatternMLP(cfg).to(dev)
     if args.init:
         net.load_state_dict(torch.load(args.init)["state_dict"])
     print(cfg, f"rows {net.total}, parameters {sum(p.numel() for p in net.parameters())}", flush=True)
