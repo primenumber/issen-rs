@@ -2,7 +2,7 @@
 mod book;
 mod compression;
 mod midgame_match;
-mod nnue_tools;
+mod pattern_mlp_tools;
 mod play;
 mod record;
 mod remote;
@@ -15,7 +15,7 @@ mod train;
 use crate::book::*;
 use crate::compression::*;
 use crate::midgame_match::*;
-use crate::nnue_tools::*;
+use crate::pattern_mlp_tools::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::selfplay::*;
@@ -585,7 +585,7 @@ fn main() {
                 .arg(
                     Arg::new("table-a")
                         .long("table-a")
-                        .help("Evaluator of A (a pattern table or an NNUE directory; default: --table)"),
+                        .help("Evaluator of A (a pattern table or a PatternMLP directory; default: --table)"),
                 )
                 .arg(
                     Arg::new("table-b")
@@ -639,13 +639,13 @@ fn main() {
                 .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL)),
         )
         .subcommand(
-            Command::new("nnue-dataset")
-                .about("Convert a text dataset to the binary format for tools/nnue/train.py")
+            Command::new("pattern-mlp-dataset")
+                .about("Convert a text dataset to the binary format for tools/pattern_mlp/train.py")
                 .arg(arg_input_file.clone())
                 .arg(arg_output_file.clone()),
         )
         .subcommand(
-            Command::new("nnue-deviate")
+            Command::new("pattern-mlp-deviate")
                 .about("Make training positions that deviate from game records by random moves")
                 .arg(arg_input_file.clone())
                 .arg(arg_output_file.clone())
@@ -664,7 +664,7 @@ fn main() {
                 .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
         )
         .subcommand(
-            Command::new("nnue-relabel")
+            Command::new("pattern-mlp-relabel")
                 .about("Replace the game results of a dataset with search scores")
                 .arg(arg_input_file.clone())
                 .arg(arg_output_file.clone())
@@ -807,14 +807,14 @@ fn main() {
         Some(("midgame-spsa", matches)) => {
             midgame_spsa(matches);
         }
-        Some(("nnue-dataset", matches)) => {
-            nnue_dataset(matches);
+        Some(("pattern-mlp-dataset", matches)) => {
+            pattern_mlp_dataset(matches);
         }
-        Some(("nnue-deviate", matches)) => {
-            nnue_deviate(matches);
+        Some(("pattern-mlp-deviate", matches)) => {
+            pattern_mlp_deviate(matches);
         }
-        Some(("nnue-relabel", matches)) => {
-            nnue_relabel(matches);
+        Some(("pattern-mlp-relabel", matches)) => {
+            pattern_mlp_relabel(matches);
         }
         Some(("eval-rmse", matches)) => {
             eval_rmse(matches);

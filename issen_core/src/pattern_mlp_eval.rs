@@ -12,7 +12,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::simd::prelude::*;
 
-// NNUE 評価関数（学習と書き出しは tools/nnue）。
+// PatternMLP 評価関数（学習と書き出しは tools/pattern_mlp）。
 //
 // パターンの対称形ごとに埋め込み表の行（i8 × 32 × R）を引いて足し合わせ（アキュムレータ）、
 // 先頭 front 個を [0, QA] に切って（SCReLU ならさらに2乗して）、石数で選んだ小さな全結合層（3層）に入れる。
@@ -46,7 +46,7 @@ const MAX_HIDDEN_VECS: usize = 2;
 const MAX_INDEX_VECS: usize = 6;
 
 #[derive(Deserialize)]
-struct NnueInstance {
+struct PatternMlpInstance {
     cells: Vec<usize>,
     offset: usize,
 }
@@ -60,7 +60,7 @@ fn default_extras() -> usize {
 }
 
 #[derive(Deserialize)]
-struct NnueConfig {
+struct PatternMlpConfig {
     format: u32,
     front: usize,
     hidden: [usize; 2],
@@ -83,7 +83,7 @@ struct NnueConfig {
     pass_flip: bool,
     // アキュムレータごとの対称形の数（instances はこの順に並んでいる）
     groups: Vec<usize>,
-    instances: Vec<NnueInstance>,
+    instances: Vec<PatternMlpInstance>,
 }
 
 // 石数のバケットごとの全結合層。
@@ -293,7 +293,7 @@ impl Drop for RowTable {
 }
 
 // N: パターンの対称形のインデックスを入れる u16x16 の本数、R: 表の行の i8x32 の本数
-struct NnueImpl<const N: usize, const R: usize> {
+struct PatternMlpImpl<const N: usize, const R: usize> {
     vectorizer: IndicesVectorizer<INDICES_VECTORIZER_PACK_SIZE, N>,
     // 対称形ごとの、表の先頭の行。詰め物の対称形は、中身が 0 の行（表の最後）を指す
     offsets: Vec<u32>,
@@ -315,8 +315,8 @@ struct NnueImpl<const N: usize, const R: usize> {
     layers: Vec<Layers>,
 }
 
-impl<const N: usize, const R: usize> NnueImpl<N, R> {
-    fn load(config: &NnueConfig, path: &Path) -> Option<Self> {
+impl<const N: usize, const R: usize> PatternMlpImpl<N, R> {
+    fn load(config: &PatternMlpConfig, path: &Path) -> Option<Self> {
         assert_eq!(config.row_width, 32 * R);
         assert!(config.instances.len() <= 16 * N);
         assert!(config.front + config.buckets <= config.row_width);
@@ -414,8 +414,8 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
         } else {
             0
         };
-        // 比較用: ISSEN_NNUE_NO_THP を設定すると、ヒュージページを頼まない
-        let huge_pages = std::env::var_os("ISSEN_NNUE_NO_THP").is_none();
+        // 比較用: ISSEN_PATTERN_MLP_NO_THP を設定すると、ヒュージページを頼まない
+        let huge_pages = std::env::var_os("ISSEN_PATTERN_MLP_NO_THP").is_none();
         let rows = RowTable::new(&rows, huge_pages);
         debug_assert!(rows.len > 0);
         Some(Self {
@@ -603,61 +603,61 @@ impl<const N: usize, const R: usize> NnueImpl<N, R> {
 }
 
 // 対称形の数と行の幅で実装を選ぶ
-enum NnueKind {
-    N3R1(NnueImpl<3, 1>),
-    N3R2(NnueImpl<3, 2>),
-    N4R1(NnueImpl<4, 1>),
-    N4R2(NnueImpl<4, 2>),
-    N5R1(NnueImpl<5, 1>),
-    N5R2(NnueImpl<5, 2>),
-    N5R4(NnueImpl<5, 4>),
-    N6R1(NnueImpl<6, 1>),
-    N6R2(NnueImpl<6, 2>),
+enum PatternMlpKind {
+    N3R1(PatternMlpImpl<3, 1>),
+    N3R2(PatternMlpImpl<3, 2>),
+    N4R1(PatternMlpImpl<4, 1>),
+    N4R2(PatternMlpImpl<4, 2>),
+    N5R1(PatternMlpImpl<5, 1>),
+    N5R2(PatternMlpImpl<5, 2>),
+    N5R4(PatternMlpImpl<5, 4>),
+    N6R1(PatternMlpImpl<6, 1>),
+    N6R2(PatternMlpImpl<6, 2>),
 }
 
 macro_rules! dispatch {
     ($self:expr, $e:ident => $body:expr) => {
         match &$self.kind {
-            NnueKind::N3R1($e) => $body,
-            NnueKind::N3R2($e) => $body,
-            NnueKind::N4R1($e) => $body,
-            NnueKind::N4R2($e) => $body,
-            NnueKind::N5R1($e) => $body,
-            NnueKind::N5R2($e) => $body,
-            NnueKind::N5R4($e) => $body,
-            NnueKind::N6R1($e) => $body,
-            NnueKind::N6R2($e) => $body,
+            PatternMlpKind::N3R1($e) => $body,
+            PatternMlpKind::N3R2($e) => $body,
+            PatternMlpKind::N4R1($e) => $body,
+            PatternMlpKind::N4R2($e) => $body,
+            PatternMlpKind::N5R1($e) => $body,
+            PatternMlpKind::N5R2($e) => $body,
+            PatternMlpKind::N5R4($e) => $body,
+            PatternMlpKind::N6R1($e) => $body,
+            PatternMlpKind::N6R2($e) => $body,
         }
     };
 }
 
-/// NNUE 評価関数。`tools/nnue/export.py` が書き出したディレクトリから読む
-pub struct NnueEvaluator {
-    kind: NnueKind,
+/// PatternMLP 評価関数。`tools/pattern_mlp/export.py` が書き出したディレクトリから読む
+pub struct PatternMlpEvaluator {
+    kind: PatternMlpKind,
 }
 
-impl NnueEvaluator {
+impl PatternMlpEvaluator {
     pub fn load(path: &Path) -> Option<Self> {
-        let file = File::open(path.join("nnue.json")).ok()?;
-        let config: NnueConfig = serde_json::from_reader(BufReader::new(file)).ok()?;
+        let file = File::open(path.join("pattern_mlp.json")).ok()?;
+        let config: PatternMlpConfig = serde_json::from_reader(BufReader::new(file)).ok()?;
         assert_eq!(config.format, 2);
         let kind = match (config.instances.len().div_ceil(16), config.row_width / 32) {
-            (0..=3, 1) => NnueKind::N3R1(NnueImpl::load(&config, path)?),
-            (0..=3, 2) => NnueKind::N3R2(NnueImpl::load(&config, path)?),
-            (4, 1) => NnueKind::N4R1(NnueImpl::load(&config, path)?),
-            (4, 2) => NnueKind::N4R2(NnueImpl::load(&config, path)?),
-            (5, 1) => NnueKind::N5R1(NnueImpl::load(&config, path)?),
-            (5, 2) => NnueKind::N5R2(NnueImpl::load(&config, path)?),
-            (5, 4) => NnueKind::N5R4(NnueImpl::load(&config, path)?),
-            (6, 1) => NnueKind::N6R1(NnueImpl::load(&config, path)?),
-            (6, 2) => NnueKind::N6R2(NnueImpl::load(&config, path)?),
-            (n, r) => panic!("unsupported NNUE shape: {n} index vectors, {r} row vectors"),
+            (0..=3, 1) => PatternMlpKind::N3R1(PatternMlpImpl::load(&config, path)?),
+            (0..=3, 2) => PatternMlpKind::N3R2(PatternMlpImpl::load(&config, path)?),
+            (4, 1) => PatternMlpKind::N4R1(PatternMlpImpl::load(&config, path)?),
+            (4, 2) => PatternMlpKind::N4R2(PatternMlpImpl::load(&config, path)?),
+            (5, 1) => PatternMlpKind::N5R1(PatternMlpImpl::load(&config, path)?),
+            (5, 2) => PatternMlpKind::N5R2(PatternMlpImpl::load(&config, path)?),
+            (5, 4) => PatternMlpKind::N5R4(PatternMlpImpl::load(&config, path)?),
+            (6, 1) => PatternMlpKind::N6R1(PatternMlpImpl::load(&config, path)?),
+            (6, 2) => PatternMlpKind::N6R2(PatternMlpImpl::load(&config, path)?),
+            (n, r) => panic!("unsupported PatternMLP shape: {n} index vectors, {r} row vectors"),
         };
         Some(Self { kind })
     }
 }
 
-impl Evaluator for NnueEvaluator {
+impl Evaluator for PatternMlpEvaluator {
     fn eval(&self, board: Board) -> i16 {
         dispatch!(self, e => e.eval_impl(board, board.mobility_bits()))
     }

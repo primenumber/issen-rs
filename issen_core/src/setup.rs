@@ -24,7 +24,7 @@ pub struct TableSize {
 #[serde(default, deny_unknown_fields)]
 pub struct SolverConfig {
     /// 評価関数のディレクトリ（作業ディレクトリからの相対パス）。
-    /// パターン評価のテーブルか、NNUE（tools/nnue/export.py の出力。nnue.json がある）
+    /// パターン評価のテーブルか、PatternMLP（tools/pattern_mlp/export.py の出力。pattern_mlp.json がある）
     pub eval_table: PathBuf,
     /// move ordering の評価値探索で使う、パターンを減らした軽い評価テーブルのディレクトリ
     /// （パターンの定義は configs/ordering-eval/config.yaml）。指定しなければ eval_table を使う
@@ -105,9 +105,9 @@ impl SolverConfig {
     }
 }
 
-/// 中盤探索（対局、棋譜や定石の生成、計測）に使う既定の評価関数（NNUE）のディレクトリ。
+/// 中盤探索（対局、棋譜や定石の生成、計測）に使う既定の評価関数（PatternMLP）のディレクトリ。
 /// 完全読みだけのときの既定は `SolverConfig::eval_table`（手の並べ替えには、軽いパターン評価で足りる）
-pub const DEFAULT_MIDGAME_EVAL: &str = "nnue-dev-261224";
+pub const DEFAULT_MIDGAME_EVAL: &str = "pattern-mlp-dev-261224";
 
 /// 作業ディレクトリ直下の `DEFAULT_MIDGAME_EVAL` を読み込んで、中盤探索と完全読みの両方に使う `SolveObj` を作る
 pub fn setup_midgame() -> SolveObj<AnyEvaluator> {

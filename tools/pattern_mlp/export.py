@@ -1,4 +1,4 @@
-"""学習したモデルを整数にして、issen-rs の NnueEvaluator が読むディレクトリに書き出す。
+"""学習したモデルを整数にして、issen-rs の PatternMlpEvaluator が読むディレクトリに書き出す。
 
 使い方:
   .venv/bin/python export.py model.pt <出力ディレクトリ> [--check valid.bin [--dump values.i16]]
@@ -8,7 +8,7 @@
 `issen-rs eval-rmse --dump` の出力と一致する（石差 ±63 の外を除く）。
 
 出力:
-- nnue.json: 構成と、パターンの対称形ごとのマスの並び・表の先頭の行。対称形は
+- pattern_mlp.json: 構成と、パターンの対称形ごとのマスの並び・表の先頭の行。対称形は
   アキュムレータごとに並べてあり、groups がそれぞれの個数（arch が acc なら1本、view なら8本）
 - weights.bin: 重み（リトルエンディアン）。順に
   - 埋め込み表: 行ごとに i8 × row_width（アキュムレータ front 個、線形の項 buckets 個、残りは 0）
@@ -31,7 +31,7 @@ import os
 import numpy as np
 import torch
 
-from model import NNUE, OUT_SCALE, PATTERN_SETS, load, pattern_cells, sym_ops, stone_bucket, table_offsets
+from model import PatternMLP, OUT_SCALE, PATTERN_SETS, load, pattern_cells, sym_ops, stone_bucket, table_offsets
 
 QA = 256
 ROW_Q = 64
@@ -92,7 +92,7 @@ def main():
     cfg = saved["cfg"]
     assert cfg["psqt"] and cfg.get("mob", True)
     screlu = cfg["act"] == "screlu"
-    net = NNUE(cfg)
+    net = PatternMLP(cfg)
     net.load_state_dict(saved["state_dict"])
     sd = {k: v.double().numpy() for k, v in net.state_dict().items()}
     F, B = cfg["front"], cfg["buckets"]
@@ -176,7 +176,7 @@ def main():
     print(f"max |w|: {np.abs(w1).max()} {np.abs(w2).max()} {np.abs(w3).max()}, max |sum| {bound / 2 ** 31:.3f} of i32")
 
     os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "nnue.json"), "w") as f:
+    with open(os.path.join(args.out, "pattern_mlp.json"), "w") as f:
         json.dump({
             "format": 2,
             "front": F,

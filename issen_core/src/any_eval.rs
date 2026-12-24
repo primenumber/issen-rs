@@ -1,15 +1,15 @@
 use crate::board::*;
 use crate::eval::*;
-use crate::nnue_eval::*;
 use crate::pattern_eval::*;
+use crate::pattern_mlp_eval::*;
 use std::path::Path;
 
 /// 実行時に選べる評価関数。ディレクトリの中身で種類を決める
-/// （`nnue.json` があれば NNUE、無ければパターンの線形和）。
+/// （`pattern_mlp.json` があれば PatternMLP、無ければパターンの線形和）。
 /// 種類の分岐は毎回同じ向きなので予測が当たる
 pub enum AnyEvaluator {
     Pattern(PatternLinearEvaluator),
-    Nnue(NnueEvaluator),
+    PatternMlp(PatternMlpEvaluator),
 }
 
 impl AnyEvaluator {
@@ -18,8 +18,8 @@ impl AnyEvaluator {
             eprintln!("evaluator directory not found: {}", path.display());
             return None;
         }
-        if path.join("nnue.json").exists() {
-            Some(AnyEvaluator::Nnue(NnueEvaluator::load(path)?))
+        if path.join("pattern_mlp.json").exists() {
+            Some(AnyEvaluator::PatternMlp(PatternMlpEvaluator::load(path)?))
         } else {
             Some(AnyEvaluator::Pattern(PatternLinearEvaluator::load(path)?))
         }
@@ -30,7 +30,7 @@ macro_rules! dispatch {
     ($self:expr, $e:ident => $body:expr) => {
         match $self {
             AnyEvaluator::Pattern($e) => $body,
-            AnyEvaluator::Nnue($e) => $body,
+            AnyEvaluator::PatternMlp($e) => $body,
         }
     };
 }
