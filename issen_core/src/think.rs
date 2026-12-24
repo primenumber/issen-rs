@@ -964,12 +964,14 @@ impl<Eval: Evaluator> Searcher<Eval> {
                         None
                     }
                 };
-                let v = match self.think(
+                // ルートは PV の局面なので、弟の子局面はβカットが起きる見込み（cut node）
+                let v = match self.think_node(
                     next,
                     -current_alpha - 1,
                     -current_alpha,
                     false,
                     depth - DEPTH_SCALE,
+                    true,
                 ) {
                     Some((v, _)) => -v,
                     None => return RootSearchResult::Aborted(partial(root_moves, best_index)),

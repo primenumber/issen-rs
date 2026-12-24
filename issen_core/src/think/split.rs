@@ -294,7 +294,8 @@ impl Team {
         }
     }
 
-    fn register(&self, me: usize, sp: &Arc<SplitPoint>) {
+    // owner_takes: 配る手のうち、持ち主がすぐに自分で読む数。その分はほかのスレッドを起こさない
+    fn register(&self, me: usize, sp: &Arc<SplitPoint>, owner_takes: usize) {
         let slot = &self.slots[me];
         slot.splits.lock().push(sp.clone());
         let count = {
@@ -305,8 +306,7 @@ impl Team {
             }
             st.remaining.count_ones() as usize
         };
-        // 1つは持ち主が自分で読む
-        self.notify(sp, count.saturating_sub(1));
+        self.notify(sp, count.saturating_sub(owner_takes));
     }
 
     fn unregister(&self, me: usize, sp: &Arc<SplitPoint>) {
@@ -403,7 +403,8 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let m = &sp.moves[index];
         loop {
             let (next_depth, child_cut) = match kind {
-                SplitKind::Root => (depth - DEPTH_SCALE, false),
+                // ルートは PV の局面なので、弟の子局面はβカットが起きる見込み（cut node）
+                SplitKind::Root => (depth - DEPTH_SCALE, true),
                 // 長男。null window の局面だけなので、子局面は親と逆の種類になる
                 SplitKind::Inner { cut_node, .. } if index == 0 => (depth - DEPTH_SCALE, !cut_node),
                 SplitKind::Inner { pv_node, cut_node } => {
@@ -556,7 +557,7 @@ impl<Eval: Evaluator> Searcher<Eval> {
     pub(super) fn search_split(&mut self, moves: ArrayVec<SplitMove, MAX_MOVES>, args: SplitArgs) -> SplitResult {
         let sp = self.new_split(moves, args, None);
         let p = self.parallel.as_ref().unwrap();
-        p.team.register(p.id, &sp);
+        p.team.register(p.id, &sp, 1);
         self.finish_split(sp)
     }
 
@@ -574,7 +575,8 @@ impl<Eval: Evaluator> Searcher<Eval> {
         let p = self.parallel.as_mut().unwrap();
         let team = p.team.clone();
         let me = p.id;
-        team.register(me, &sp);
+        // 持ち主は長男を読むので、弟は全部ほかのスレッドに任せる
+        team.register(me, &sp, 0);
         let previous = p.current.replace(sp.clone());
         let eldest = self.think_node(
             sp.moves[0].board,
