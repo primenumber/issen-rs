@@ -662,6 +662,26 @@ fn main() {
                 .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
         )
         .subcommand(
+            Command::new("nnue-relabel")
+                .about("Replace the game results of a dataset with search scores")
+                .arg(arg_input_file.clone())
+                .arg(arg_output_file.clone())
+                .arg(Arg::new("original").long("original").required(true)
+                    .help("Output of the same positions in the same order with the original scores"))
+                .arg(Arg::new("fraction").long("fraction").default_value("1.0").value_parser(value_parser!(f64))
+                    .help("Fraction of the positions to pick at random"))
+                .arg(Arg::new("limit").short('n').default_value("1000000000").value_parser(value_parser!(usize))
+                    .help("Maximum number of positions"))
+                .arg(Arg::new("min-empties").long("min-empties").default_value("17").value_parser(value_parser!(i8))
+                    .help("Positions with fewer empties keep the original scores"))
+                .arg(Arg::new("depth").short('d').default_value("10").value_parser(value_parser!(i32))
+                    .help("Search depth of the scores (the average of this depth and the next)"))
+                .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
+                .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL))
+                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
+        )
+        .subcommand(
             Command::new("eval-rmse")
                 .about("Measure the error of an evaluator against the scores of a dataset")
                 .arg(arg_input_file.clone())
@@ -766,6 +786,9 @@ fn main() {
         }
         Some(("nnue-deviate", matches)) => {
             nnue_deviate(matches);
+        }
+        Some(("nnue-relabel", matches)) => {
+            nnue_relabel(matches);
         }
         Some(("eval-rmse", matches)) => {
             eval_rmse(matches);

@@ -1,6 +1,7 @@
 // NNUE 評価関数の学習と検証のためのツール
 // - nnue-dataset: テキストのデータセット（gen-dataset の出力）を、学習スクリプト tools/nnue/train.py が読むバイナリにする
 // - nnue-deviate: 棋譜の途中の局面からランダムな手を打って外れた局面と、その探索値のデータを作る
+// - nnue-relabel: 対局の結果が値のデータセットから、値を探索の値に替えたデータを作る
 // - eval-rmse: データセットの石差に対する評価関数の誤差を、石数の範囲ごとに測る
 // - eval-bench: 評価関数の速度を1スレッドで測る
 use crate::midgame_match::{new_searcher, num_cpus};
@@ -132,6 +133,29 @@ impl Labeler {
     }
 }
 
+fn make_labelers(
+    evaluator: &Arc<AnyEvaluator>,
+    solve_evaluator: &Arc<AnyEvaluator>,
+    depth: i32,
+    solve_empties: i8,
+    threads: usize,
+) -> Vec<Labeler> {
+    (0..threads)
+        .map(|_| Labeler {
+            searcher: new_searcher(evaluator, MidgameParams::default(), 64),
+            solve_obj: SolveObj::new(
+                Arc::new(ResCacheTable::new(64, 4096)),
+                Arc::new(EvalCacheTable::new(16, 4096)),
+                solve_evaluator.clone(),
+                SearchParams::default(),
+                0,
+            ),
+            depth,
+            solve_empties,
+        })
+        .collect()
+}
+
 /// 学習データの棋譜は最善手で進めたものばかりで、悪手のあとの局面が足りない。それを補うデータを作る。
 /// 棋譜の途中の局面からランダムに 1〜3 手打った局面を、完全読みか探索の値で採点する
 pub fn nnue_deviate(matches: &ArgMatches) {
@@ -163,20 +187,7 @@ pub fn nnue_deviate(matches: &ArgMatches) {
         .get_one::<usize>("threads")
         .copied()
         .unwrap_or_else(num_cpus);
-    let mut labelers: Vec<Labeler> = (0..threads)
-        .map(|_| Labeler {
-            searcher: new_searcher(&evaluator, MidgameParams::default(), 64),
-            solve_obj: SolveObj::new(
-                Arc::new(ResCacheTable::new(64, 4096)),
-                Arc::new(EvalCacheTable::new(16, 4096)),
-                solve_evaluator.clone(),
-                SearchParams::default(),
-                0,
-            ),
-            depth,
-            solve_empties,
-        })
-        .collect();
+    let mut labelers = make_labelers(&evaluator, &solve_evaluator, depth, solve_empties, threads);
     let start = Instant::now();
     let mut count = 0;
     // まとまりごとに書き出す（途中で止めても、そこまでのデータが残る。続きは --start で作る）
@@ -237,6 +248,65 @@ pub fn nnue_deviate(matches: &ArgMatches) {
             (c * CHUNK + chunk.len()),
             count as f64 / elapsed
         );
+    }
+}
+
+/// 対局の結果が値になっているデータセットから局面を抜き出し、値を探索の値に替えたデータを作る。
+/// 同じ局面・同じ順の、値が元のままのデータも書き出すので、2つを混ぜた値で学習できる
+pub fn nnue_relabel(matches: &ArgMatches) {
+    let input = matches.get_one::<String>("INPUT").unwrap();
+    let create = |name: &str| BufWriter::new(File::create_new(matches.get_one::<String>(name).unwrap()).unwrap());
+    let mut writer = create("OUTPUT");
+    let mut original_writer = create("original");
+    let fraction = *matches.get_one::<f64>("fraction").unwrap();
+    let depth = *matches.get_one::<i32>("depth").unwrap();
+    let min_empties = *matches.get_one::<i8>("min-empties").unwrap();
+    let limit = *matches.get_one::<usize>("limit").unwrap();
+    let load = |name: &str| Arc::new(AnyEvaluator::load(Path::new(matches.get_one::<String>(name).unwrap())).unwrap());
+    let threads = matches
+        .get_one::<usize>("threads")
+        .copied()
+        .unwrap_or_else(num_cpus);
+    let mut labelers = make_labelers(&load("table"), &load("solve-table"), depth, 0, threads);
+    let mut rng = SmallRng::seed_from_u64(*matches.get_one::<u64>("seed").unwrap());
+    let mut dataset = load_dataset(Path::new(input));
+    dataset.retain(|_| rng.random_bool(fraction));
+    dataset.truncate(limit);
+    let start = Instant::now();
+    let mut done = 0;
+    const CHUNK: usize = 1 << 17;
+    const BLOCK: usize = 64;
+    for chunk in dataset.chunks(CHUNK) {
+        let mut scores: Vec<i8> = chunk.iter().map(|x| x.1).collect();
+        // 空きが少ない局面は、対局で完全読みをしているので、結果がそのまま正しい値になっている
+        let jobs = std::sync::Mutex::new(chunk.chunks(BLOCK).zip(scores.chunks_mut(BLOCK)));
+        std::thread::scope(|s| {
+            for labeler in labelers.iter_mut() {
+                let jobs = &jobs;
+                s.spawn(move || loop {
+                    let Some((positions, scores)) = jobs.lock().unwrap().next() else {
+                        break;
+                    };
+                    labeler.searcher.cache_generation += 1;
+                    for (&(board, _), score) in positions.iter().zip(scores) {
+                        if popcnt(board.empty()) >= min_empties && board.mobility_bits() != 0 {
+                            *score = labeler.label(board);
+                        }
+                    }
+                });
+            }
+        });
+        for (&(board, original), &score) in chunk.iter().zip(&scores) {
+            writer.write_all(&pack_record(board, score)).unwrap();
+            original_writer
+                .write_all(&pack_record(board, original))
+                .unwrap();
+        }
+        writer.flush().unwrap();
+        original_writer.flush().unwrap();
+        done += chunk.len();
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!("{done}/{} positions, {elapsed:.0}s", dataset.len());
     }
 }
 
