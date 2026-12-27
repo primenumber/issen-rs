@@ -383,12 +383,27 @@ fn fastest_first<Eval: Evaluator>(
         }
         order.sort_unstable();
     }
-    if rem >= solve_obj.params.eval_mobility_ordering_limit {
+    let mut scores = [0i16; MAX_FFS_NEXT];
+    // 子局面に、その評価値を node_eval で渡す
+    let mut scored = false;
+    // 親がこの局面の評価値を求めていて、それが窓から ordering_far 石以上離れていたら、評価値では並べない
+    // （着手可能数だけで並べる）。上に離れていれば最初の手でたいていカットでき、
+    // 下に離れていれば全部の手を探索するので、評価のコストに見合わない
+    let far = solve_obj.params.ordering_far as i32;
+    let by_eval = rem >= solve_obj.params.eval_mobility_ordering_limit && {
+        let node_eval = std::mem::replace(&mut solve_obj.node_eval, i16::MIN);
+        node_eval == i16::MIN || {
+            let scale = solve_obj.ordering_evaluator.score_scale() as i32;
+            let e = node_eval as i32;
+            e < (beta as i32 + far) * scale && e > (alpha as i32 - far) * scale
+        }
+    };
+    if by_eval {
+        scored = far < i8::MAX as i32;
         // 子局面の評価値（相手から見た値なので小さいほどよい）に、相手の weighted mobility を
         // 1 あたり EVAL_MOBILITY_WEIGHT 石として加点して並べる。
         // キーの上位がスコア（負にならないようずらす）、下位 8 ビットが nexts の添字
         const EVAL_MOBILITY_WEIGHT: i32 = 3;
-        let mut scores = [0i16; MAX_FFS_NEXT];
         solve_obj
             .ordering_evaluator
             .eval_children(board, &nexts, &mut scores[..nexts.len()]);
@@ -411,9 +426,15 @@ fn fastest_first<Eval: Evaluator>(
         }
         let key = order[i];
         let (next, next_mobility) = nexts[(key & 0xff) as usize];
+        let child_eval = scores[(key & 0xff) as usize];
         let child_res = negascout_impl((alpha, beta), !early && i == 0, |window| {
             if static_child {
                 static_order(solve_obj, next, window, false, Some(next_mobility), stat)
+            } else if scored {
+                solve_obj.node_eval = child_eval;
+                let child_res = solve_inner_impl(solve_obj, next, window, false, Some(next_mobility), stat);
+                solve_obj.node_eval = i16::MIN;
+                child_res
             } else {
                 solve_inner_impl(solve_obj, next, window, false, Some(next_mobility), stat)
             }
@@ -453,7 +474,7 @@ fn move_ordering_by_eval<Eval: Evaluator>(
     if let Some((res, pos)) = etc_cut(solve_obj, board, beta) {
         return (res, Some(pos));
     }
-    let (v, estimate) = move_ordering_impl(solve_obj, board, old_best);
+    let (v, estimate) = move_ordering_impl(solve_obj, board, old_best, (alpha, beta));
     if let Some(estimate) = estimate
         && let Some(res) = selective_cut(solve_obj, estimate, (alpha, beta))
     {

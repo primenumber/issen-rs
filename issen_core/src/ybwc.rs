@@ -635,7 +635,7 @@ fn ybwc_body<Eval: Evaluator>(
     if let Some((res, pos)) = etc_cut(&ctx.solve_obj, board, beta) {
         return Some((res, Some(pos)));
     }
-    let (v, estimate) = move_ordering_impl(&mut ctx.solve_obj, board, old_best);
+    let (v, estimate) = move_ordering_impl(&mut ctx.solve_obj, board, old_best, (alpha, beta));
     if let Some(estimate) = estimate
         && let Some(res) = selective_cut(&ctx.solve_obj, estimate, (alpha, beta))
     {
