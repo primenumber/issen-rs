@@ -383,6 +383,17 @@ fn fastest_first<Eval: Evaluator>(
         }
         order.sort_unstable();
     }
+    // 子局面が共有置換表に載る空きマス数なら、並べる前に子局面の置換表を引き、上界だけでカットできる手が
+    // あればそこで返す（ETC）。クラスタは上でプリフェッチしてある
+    if child_rem >= solve_obj.params.res_cache_limit {
+        for &(next, _) in nexts.iter() {
+            if let Some(cache) = solve_obj.res_cache.get(next)
+                && -cache.upper >= beta
+            {
+                return -cache.upper;
+            }
+        }
+    }
     let mut scores = [0i16; MAX_FFS_NEXT];
     // 子局面に、その評価値を node_eval で渡す
     let mut scored = false;
