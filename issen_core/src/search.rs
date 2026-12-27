@@ -17,9 +17,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::cmp::{max, min};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -736,29 +736,90 @@ pub fn solve<Eval: Evaluator>(
     solve_parallel(solve_obj, board, (alpha, beta), passed, depth, num_threads)
 }
 
+/// 1つの局面を1回探索する手段。事前パスと完全読みを重ねる手順（solve_sequence）が使う
+pub(crate) trait RootSearch<Eval: Evaluator> {
+    fn solve_obj(&mut self) -> &mut SolveObj<Eval>;
+    /// 探索する。exact は完全読み（事前パスでない）かどうか
+    fn search(
+        &mut self,
+        board: Board,
+        window: (i8, i8),
+        passed: bool,
+        depth: i8,
+        exact: bool,
+    ) -> (i8, Option<Hand>, SolveStat);
+}
+
+// 探索のたびに全スレッドを動かして、1つの局面を探索する
+struct Standalone<'a, Eval: Evaluator> {
+    solve_obj: &'a mut SolveObj<Eval>,
+    num_threads: Option<usize>,
+}
+
+impl<Eval: Evaluator> RootSearch<Eval> for Standalone<'_, Eval> {
+    fn solve_obj(&mut self) -> &mut SolveObj<Eval> {
+        self.solve_obj
+    }
+
+    fn search(
+        &mut self,
+        board: Board,
+        window: (i8, i8),
+        passed: bool,
+        depth: i8,
+        exact: bool,
+    ) -> (i8, Option<Hand>, SolveStat) {
+        // 事前パスは parallel_algorithm によらず YBWC で探索する
+        if exact && self.solve_obj.params.parallel_algorithm == ParallelAlgorithm::Abdada {
+            simplified_abdada(
+                self.solve_obj,
+                board,
+                window,
+                passed,
+                depth,
+                self.num_threads,
+            )
+        } else {
+            ybwc(
+                self.solve_obj,
+                board,
+                window,
+                passed,
+                depth,
+                self.num_threads,
+            )
+        }
+    }
+}
+
+// 事前パスの番号。まとめ解きでは複数の局面の事前パスが同じ hint_cache を同時に使うので、プロセス全体で一意にする
+static HINT_GENERATION: AtomicU32 = AtomicU32::new(0);
+
 // 完全読みの前に、選択的探索（事前パス）で hint_cache に最善手を入れておく。
 // 戻り値は事前パスの統計と、最後のパスが求めたルートの値（事前パスを行わなければ None）
 fn selective_pre_passes<Eval: Evaluator>(
-    solve_obj: &mut SolveObj<Eval>,
+    searcher: &mut impl RootSearch<Eval>,
     board: Board,
     (alpha, beta): (i8, i8),
     passed: bool,
     depth: i8,
-    num_threads: Option<usize>,
 ) -> (SolveStat, Option<i8>) {
     let mut stat = SolveStat::zero();
     let mut value = None;
-    if popcnt(board.empty()) < solve_obj.params.selective_min_empties {
+    if popcnt(board.empty()) < searcher.solve_obj().params.selective_min_empties {
         return (stat, value);
     }
-    for margin in solve_obj.params.selective_margins.clone() {
+    for margin in searcher.solve_obj().params.selective_margins.clone() {
+        let solve_obj = searcher.solve_obj();
         solve_obj.selective = Some(margin as i32 * solve_obj.evaluator.score_scale() as i32);
-        solve_obj.hint_generation = solve_obj.hint_generation.wrapping_add(1);
-        let (res, _, pass_stat) = ybwc(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+        solve_obj.hint_generation = HINT_GENERATION
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let (res, _, pass_stat) = searcher.search(board, (alpha, beta), passed, depth, false);
         stat.merge(pass_stat);
         value = Some(res);
     }
-    solve_obj.selective = None;
+    searcher.solve_obj().selective = None;
     (stat, value)
 }
 
@@ -769,36 +830,20 @@ fn aspiration_window(estimate: i8) -> (i8, i8) {
     (estimate - width, estimate + width)
 }
 
-// 1回の完全読み
-fn solve_exact<Eval: Evaluator>(
-    solve_obj: &mut SolveObj<Eval>,
-    board: Board,
-    window: (i8, i8),
-    passed: bool,
-    depth: i8,
-    num_threads: Option<usize>,
-) -> (i8, Option<Hand>, SolveStat) {
-    match solve_obj.params.parallel_algorithm {
-        ParallelAlgorithm::Abdada => simplified_abdada(solve_obj, board, window, passed, depth, num_threads),
-        ParallelAlgorithm::Ybwc => ybwc(solve_obj, board, window, passed, depth, num_threads),
-    }
-}
-
 // 見積もり estimate の周りの窓で完全読みをして、外れたら残りの側を探索し直す
 fn solve_aspiration<Eval: Evaluator>(
-    solve_obj: &mut SolveObj<Eval>,
+    searcher: &mut impl RootSearch<Eval>,
     board: Board,
     (alpha, beta): (i8, i8),
     passed: bool,
     depth: i8,
-    num_threads: Option<usize>,
     estimate: i8,
 ) -> (i8, Option<Hand>, SolveStat) {
     let (low, high) = aspiration_window(estimate);
     if low <= alpha || beta <= high {
-        return solve_exact(solve_obj, board, (alpha, beta), passed, depth, num_threads);
+        return searcher.search(board, (alpha, beta), passed, depth, true);
     }
-    let (res, best, mut stat) = solve_exact(solve_obj, board, (low, high), passed, depth, num_threads);
+    let (res, best, mut stat) = searcher.search(board, (low, high), passed, depth, true);
     // 窓の中か、呼び出し側の窓の外だと分かったら、探索し直さなくてよい
     if (low < res && res < high) || res <= alpha || beta <= res {
         return (res, best, stat);
@@ -809,7 +854,7 @@ fn solve_aspiration<Eval: Evaluator>(
     } else {
         (res - 1, beta)
     };
-    let (res2, best2, stat2) = solve_exact(solve_obj, board, window, passed, depth, num_threads);
+    let (res2, best2, stat2) = searcher.search(board, window, passed, depth, true);
     stat.merge(stat2);
     // 上に外れて値が変わらなければ、1回目の手がその値以上だと証明できている。
     // 2回目は、置換表の下界で窓が狭まって、どの手も alpha を超えないまま終わることがある
@@ -821,6 +866,25 @@ fn solve_aspiration<Eval: Evaluator>(
     (res2, best, stat)
 }
 
+// 事前パスを重ねてから完全読みをする
+fn solve_sequence<Eval: Evaluator>(
+    searcher: &mut impl RootSearch<Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+) -> (i8, Option<Hand>, SolveStat) {
+    let (pre_stat, estimate) = selective_pre_passes(searcher, board, (alpha, beta), passed, depth);
+    let (res, best, mut stat) = match estimate {
+        Some(estimate) if searcher.solve_obj().params.aspiration => {
+            solve_aspiration(searcher, board, (alpha, beta), passed, depth, estimate)
+        }
+        _ => searcher.search(board, (alpha, beta), passed, depth, true),
+    };
+    stat.merge(pre_stat);
+    (res, best, stat)
+}
+
 fn solve_parallel<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
@@ -829,21 +893,54 @@ fn solve_parallel<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
-    let (pre_stat, estimate) = selective_pre_passes(solve_obj, board, (alpha, beta), passed, depth, num_threads);
-    let (res, best, mut stat) = match estimate {
-        Some(estimate) if solve_obj.params.aspiration => solve_aspiration(
-            solve_obj,
-            board,
-            (alpha, beta),
-            passed,
-            depth,
-            num_threads,
-            estimate,
-        ),
-        _ => solve_exact(solve_obj, board, (alpha, beta), passed, depth, num_threads),
+    let mut searcher = Standalone {
+        solve_obj,
+        num_threads,
     };
-    stat.merge(pre_stat);
-    (res, best, stat)
+    solve_sequence(&mut searcher, board, (alpha, beta), passed, depth)
+}
+
+/// solve_batch が返す、局面1つの結果
+pub struct BatchResult {
+    pub score: i8,
+    pub best: Option<Hand>,
+    pub stat: SolveStat,
+    /// この局面を解き始めてから解き終わるまでの時間（ほかの局面と並行に解くので、合計は全体の時間にならない）
+    pub elapsed: Duration,
+}
+
+/// 局面をまとめて完全読みする。結果は boards と同じ順。
+/// 各スレッドがまだ始まっていない局面を1つずつ受け持ち、局面が尽きたら、解き終わっていない局面を手伝う（YBWC）。
+/// 1つの局面を全スレッドで探索する（solve を順に呼ぶ）より、先走りの探索と待ち時間が少ない分だけ速い。
+/// parallel_algorithm によらず YBWC を使う
+pub fn solve_batch<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    boards: &[Board],
+    num_threads: Option<usize>,
+) -> Vec<BatchResult> {
+    // 置換表の世代は局面ごとに変える（無関係な局面の古いエントリを追い出せるように）
+    let base_generation = solve_obj.cache_generation;
+    solve_obj.cache_generation = base_generation.wrapping_add(boards.len() as u32);
+    let last_generation = solve_obj.cache_generation;
+    let results = ybwc_batch(solve_obj, num_threads, boards.len(), |index, searcher| {
+        let start = Instant::now();
+        searcher.solve_obj().cache_generation = base_generation.wrapping_add(index as u32 + 1);
+        let (score, best, stat) = solve_sequence(
+            searcher,
+            boards[index],
+            (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
+            false,
+            0,
+        );
+        BatchResult {
+            score,
+            best,
+            stat,
+            elapsed: start.elapsed(),
+        }
+    });
+    solve_obj.cache_generation = last_generation;
+    results
 }
 
 // num_threads: number of searching threads, use number of cpus when None

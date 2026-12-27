@@ -1,0 +1,10 @@
+# 手の並べ替えに PatternMLP を使う完全読みソルバーの設定。
+# `issen-rs ffobench -c configs/pattern-mlp.toml` で読み込む（書かなかった項目はデフォルトの値）。
+# パターン評価（table-220710）より評価1回は遅いが、並べ替えが良くなってノード数が約 26% 減り、
+# 25石空きでは時間も約 11% 短い（docs/search-experiments.md）。重みのディレクトリは git で管理していない
+
+eval_table = "pattern-mlp-dev-261224"
+
+[search]
+# 評価値が正確な分、事前パスのマージンを狭くできる（[4, 8, 16] より約 2% 速い）
+selective_margins = [2, 5, 10]

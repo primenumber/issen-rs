@@ -251,15 +251,11 @@ fn check_aspiration(num_threads: usize, algorithm: ParallelAlgorithm) {
             solve_obj.cache_generation += 1;
             // 前の見積もりでの結果を使わないよう、置換表を空にする
             solve_obj.res_cache = Arc::new(ResCacheTable::new(16, 256));
-            let (res, best, _) = solve_aspiration(
-                &mut solve_obj,
-                board,
-                full,
-                false,
-                0,
-                Some(num_threads),
-                estimate,
-            );
+            let mut searcher = Standalone {
+                solve_obj: &mut solve_obj,
+                num_threads: Some(num_threads),
+            };
+            let (res, best, _) = solve_aspiration(&mut searcher, board, full, false, 0, estimate);
             assert_eq!(res, desired, "estimate {} of {:?}", estimate, board);
             if let Some(Hand::Play(pos)) = best {
                 let next = board.play(pos).unwrap();
@@ -287,6 +283,85 @@ fn test_aspiration_parallel() {
 #[test]
 fn test_aspiration_parallel_abdada() {
     check_aspiration(8, ParallelAlgorithm::Abdada);
+}
+
+// まとめ解きが、局面ごとの正しいスコアと最善の手を、渡した順に返すこと。
+// 並列部分を空きマスの少ない局面まで広げて、事前パスと、局面が尽きたあとにほかの局面を手伝う経路を通す
+fn check_solve_batch(num_threads: usize, margins: &[i8]) {
+    let mut solve_obj = setup_for_test();
+    solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.res_cache_limit = 5;
+    solve_obj.params.selective_margins = margins.to_vec();
+    solve_obj.params.selective_min_empties = 0;
+    let dataset = load_stress_test_set();
+    let boards: Vec<Board> = dataset.iter().map(|&(board, _)| board).collect();
+    let full = (-(BOARD_SIZE as i8), BOARD_SIZE as i8);
+    // 2回目は、スレッドとその設定を使い回す
+    for _ in 0..2 {
+        let generation = solve_obj.cache_generation;
+        let results = solve_batch(&mut solve_obj, &boards, Some(num_threads));
+        assert_eq!(results.len(), dataset.len());
+        assert_eq!(
+            solve_obj.cache_generation,
+            generation + dataset.len() as u32
+        );
+        // 手伝ったルートの設定が、呼び出したスレッドの SolveObj に残っていないこと
+        assert_eq!(solve_obj.selective, None);
+        for (&(board, desired), result) in dataset.iter().zip(results.iter()) {
+            assert_eq!(result.score, desired, "{:?}", board);
+            if let Some(Hand::Play(pos)) = result.best {
+                let next = board.play(pos).unwrap();
+                let (next_res, _) = crate::endgame::solve_inner(&mut solve_obj, next, full, false);
+                assert_eq!(-next_res, desired, "best move {} of {:?}", pos, board);
+            }
+        }
+    }
+    assert!(solve_batch(&mut solve_obj, &[], Some(num_threads)).is_empty());
+    // まとめ解きのあとも、ふつうの探索ができること
+    let (board, desired) = dataset[0];
+    let (res, _, _) = solve(
+        &mut solve_obj,
+        &[],
+        board,
+        full,
+        false,
+        0,
+        Some(num_threads),
+    );
+    assert_eq!(res, desired);
+}
+
+#[test]
+fn test_solve_batch_single_thread() {
+    check_solve_batch(1, &[2, 6]);
+}
+
+#[test]
+fn test_solve_batch_parallel() {
+    check_solve_batch(8, &[2, 6]);
+}
+
+#[test]
+fn test_solve_batch_without_pre_pass() {
+    check_solve_batch(8, &[]);
+}
+
+// 局面より多いスレッドで解く（ほとんどのスレッドが最初から手伝いに回る）
+#[test]
+fn test_solve_batch_few_boards() {
+    let mut solve_obj = setup_for_test();
+    solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.res_cache_limit = 5;
+    solve_obj.params.selective_margins = vec![2, 6];
+    solve_obj.params.selective_min_empties = 0;
+    let dataset = load_stress_test_set();
+    for chunk in dataset.chunks(3).take(100) {
+        let boards: Vec<Board> = chunk.iter().map(|&(board, _)| board).collect();
+        let results = solve_batch(&mut solve_obj, &boards, Some(8));
+        for (&(board, desired), result) in chunk.iter().zip(results.iter()) {
+            assert_eq!(result.score, desired, "{:?}", board);
+        }
+    }
 }
 
 // 事前パスの上下界は、同じパスが書いたものだけを使うこと
