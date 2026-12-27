@@ -62,6 +62,10 @@ struct SplitState {
     redo: u32,
     // 置き場から取り下げた。このあと手を戻してはいけない
     dead: bool,
+    // null window を上回った手を、窓を開いて探索し直しているスレッドがいる
+    pv_busy: bool,
+    // pv_busy のあいだに null window を上回った手。開いた窓の探索が終わってから、新しい alpha で配り直す
+    deferred: u32,
 }
 
 // 1回のルート探索（ある局面の、事前パス1回か完全読み1回）の情報。
@@ -413,6 +417,8 @@ fn flush_stats<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &SplitPoint
 fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoint>, index: usize, alpha: i8) -> bool {
     let (pos, next) = sp.moves[index];
     let beta = sp.beta;
+    // このスレッドが、窓を開いた探索の番を取った
+    let mut pv = false;
     let result = (|| {
         let (cres, _) = ybwc_intro(
             ctx,
@@ -429,7 +435,42 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
             return Some((tmp, true));
         }
         if alpha < tmp && tmp < beta {
-            // ほかのスレッドが alpha を上げていたら、その値から探索し直す
+            // 窓を開いた探索（事前パスでは打ち切りが効かず、高くつく）は、分割点ごとに 1 本ずつ行う。
+            // 逐次探索なら、最善手を上回った手だけが 1 本ずつ探索し直される。同時に何本も上回ったときに
+            // 全部を開いた窓で探索すると、そのほとんどは、先の 1 本が上げた alpha に届かない手の探索になる
+            loop {
+                let cur = {
+                    let mut st = sp.state.lock();
+                    if st.cut {
+                        return Some((tmp, false));
+                    }
+                    if st.pv_busy {
+                        st.deferred |= 1 << index;
+                        return Some((tmp, true));
+                    }
+                    if st.alpha <= max(alpha, tmp - 1) || tmp > st.alpha {
+                        // tmp は下界。いまの alpha を上回っているので、開いた窓で値を求める
+                        st.pv_busy = true;
+                        pv = true;
+                        break;
+                    }
+                    st.alpha
+                };
+                // ほかのスレッドが alpha を tmp 以上に上げた。その alpha を上回るかを null window で確かめる
+                let (cres, _) = ybwc_intro(
+                    ctx,
+                    Some(sp),
+                    next,
+                    (-cur - 1, -cur),
+                    false,
+                    sp.depth + 1,
+                    NodeType::Cut,
+                )?;
+                tmp = -cres;
+                if tmp <= cur || tmp >= beta {
+                    return Some((tmp, false));
+                }
+            }
             let lower = max(tmp, sp.state.lock().alpha);
             if lower < beta {
                 let (cres, _) = ybwc_intro(
@@ -450,9 +491,19 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
     let wake_owner = {
         let mut st = sp.state.lock();
         st.running -= 1;
+        if pv {
+            // 待たせていた手を、新しい alpha で配り直す（このあと下で alpha を更新する）
+            st.pv_busy = false;
+        }
         if let Some((_, true)) = result {
-            // 長男がもう終わっていたら、すぐ配り直す
-            if sp.speculative.load(Ordering::Relaxed) {
+            if st.deferred & (1 << index) != 0 {
+                // 開いた窓の探索が終わるまで待つ。もう終わっていたら、すぐ配り直す
+                if !st.pv_busy {
+                    st.deferred &= !(1 << index);
+                    opened = sp.requeue(&ctx.shared, &mut st, 1 << index);
+                }
+            } else if sp.speculative.load(Ordering::Relaxed) {
+                // 長男がもう終わっていたら、すぐ配り直す
                 st.redo |= 1 << index;
             } else {
                 opened = sp.requeue(&ctx.shared, &mut st, 1 << index);
@@ -477,6 +528,10 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
                     opened = true;
                 }
             }
+        }
+        if pv && !st.cut {
+            let deferred = std::mem::take(&mut st.deferred);
+            opened |= sp.requeue(&ctx.shared, &mut st, deferred);
         }
         st.cut || (st.running == 0 && st.remaining == 0)
     };
@@ -580,6 +635,8 @@ fn ybwc_body<Eval: Evaluator>(
                 counted: false,
                 done: 0,
                 redo: 0,
+                pv_busy: false,
+                deferred: 0,
                 dead: false,
             }),
         })
