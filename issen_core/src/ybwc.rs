@@ -158,6 +158,20 @@ impl SplitPoint {
         true
     }
 
+    // アドレスが ancestor の分割点が、この分割点か、その親をたどった先にあるか
+    fn is_under_ptr(self: &Arc<Self>, ancestor: usize) -> bool {
+        let mut cur = self;
+        loop {
+            if Arc::as_ptr(cur) as usize == ancestor {
+                return true;
+            }
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+    }
+
     fn is_under(self: &Arc<Self>, ancestor: &Arc<SplitPoint>) -> bool {
         let mut cur = self;
         loop {
@@ -183,7 +197,8 @@ struct Slot {
 struct Shared {
     slots: Vec<CachePadded<Slot>>,
     // 寝ている（寝ようとしている）スレッドの番号と、その数の写し
-    parked: Mutex<Vec<usize>>,
+    // 寝ている（寝ようとしている）スレッドの (番号, 待っている分割点のアドレス。仕事が無いだけなら 0)
+    parked: Mutex<Vec<(usize, usize)>>,
     nparked: AtomicUsize,
     // 全部の探索が終わった。手伝うスレッドはループを抜ける
     finished: AtomicBool,
@@ -204,18 +219,32 @@ impl Shared {
         }
     }
 
-    // 待っているスレッドに、状況が変わったことを知らせる
-    fn notify(&self) {
+    // 分割点 sp に配る手ができたことを、それを取れるスレッドに知らせる。
+    // 起こすのは、手の数までの、仕事が無いスレッドと、sp を下に持つ分割点で待っている持ち主だけ。
+    // 全員を起こすと、探索の木が細いとき（事前パス）に、起きたスレッドのほとんどが手を取れずにまた眠り、
+    // 起こす側もその数だけシステムコールを呼ぶ
+    fn notify(&self, sp: &Arc<SplitPoint>) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        if self.nparked.load(Ordering::SeqCst) > 0 {
-            let parked = {
-                let mut parked = self.parked.lock();
-                self.nparked.store(0, Ordering::SeqCst);
-                std::mem::take(&mut *parked)
-            };
-            for id in parked {
-                self.unpark(id);
+        if self.nparked.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut wake: ArrayVec<usize, MAX_NEXT_COUNT> = ArrayVec::new();
+        {
+            let mut parked = self.parked.lock();
+            // あとから寝たスレッドを先に起こす
+            let mut i = parked.len();
+            while i > 0 && wake.len() < sp.moves.len() {
+                i -= 1;
+                let (id, under) = parked[i];
+                if under == 0 || sp.is_under_ptr(under) {
+                    wake.push(id);
+                    parked.remove(i);
+                }
             }
+            self.nparked.store(parked.len(), Ordering::SeqCst);
+        }
+        for id in wake {
+            self.unpark(id);
         }
     }
 
@@ -231,7 +260,7 @@ impl Shared {
                 slot.avail.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.notify();
+        self.notify(sp);
     }
 
     fn unregister(&self, me: usize, sp: &Arc<SplitPoint>) {
@@ -291,10 +320,10 @@ impl Shared {
 
     // epoch が変わる（分割点が公開される、手伝いが終わる、など）まで眠って待つ。
     // epoch は、呼び出し側が待つ条件を確かめる前に読んだ値。理由なく戻ることもある
-    fn wait(&self, me: usize, epoch: usize) {
+    fn wait(&self, me: usize, epoch: usize, under: Option<&Arc<SplitPoint>>) {
         {
             let mut parked = self.parked.lock();
-            parked.push(me);
+            parked.push((me, under.map_or(0, |u| Arc::as_ptr(u) as usize)));
             self.nparked.store(parked.len(), Ordering::SeqCst);
         }
         // notify は epoch を増やしてから nparked を見るので、ここで変わっていなければ必ず起こしてもらえる
@@ -302,7 +331,7 @@ impl Shared {
             thread::park();
         }
         let mut parked = self.parked.lock();
-        if let Some(i) = parked.iter().position(|&id| id == me) {
+        if let Some(i) = parked.iter().position(|&(id, _)| id == me) {
             parked.swap_remove(i);
             self.nparked.store(parked.len(), Ordering::SeqCst);
         }
@@ -452,7 +481,7 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
         st.cut || (st.running == 0 && st.remaining == 0)
     };
     if opened {
-        ctx.shared.notify();
+        ctx.shared.notify(sp);
     }
     if wake_owner && sp.owner != ctx.id {
         ctx.shared.epoch.fetch_add(1, Ordering::SeqCst);
@@ -624,7 +653,7 @@ fn ybwc_body<Eval: Evaluator>(
             }
         };
         if requeued {
-            ctx.shared.notify();
+            ctx.shared.notify(&sp);
         }
         if keep {
             split = Some(sp);
@@ -698,7 +727,7 @@ fn ybwc_body<Eval: Evaluator>(
         let idle_start = Instant::now();
         let work = ctx.shared.find_work(Some(&sp));
         if work.is_none() {
-            ctx.shared.wait(ctx.id, epoch);
+            ctx.shared.wait(ctx.id, epoch, Some(&sp));
             ctx.wait_count += 1;
         }
         ctx.wait_nanos += idle_start.elapsed().as_nanos() as u64;
@@ -792,7 +821,7 @@ fn helper_loop<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>) {
         let idle_start = Instant::now();
         let found = ctx.shared.find_work(None);
         if found.is_none() {
-            ctx.shared.wait(ctx.id, epoch);
+            ctx.shared.wait(ctx.id, epoch, None);
             ctx.wait_count += 1;
         }
         ctx.wait_nanos += idle_start.elapsed().as_nanos() as u64;
