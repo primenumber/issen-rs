@@ -10,6 +10,30 @@ use crate::table::*;
 use arrayvec::ArrayVec;
 use std::cmp::max;
 
+// fastest-first のキーで、weighted mobility が同じ手のあいだの順序を決める値の上限と、偶数理論の重み。
+// 着手可能数の差を覆さない範囲で、空きマスが奇数個の象限の手、マスの種類の順に先に試す
+const FFS_M: u32 = 16;
+const FFS_P: u32 = 8;
+
+// マスの種類（小さいほど先に試す）: 隅、A、B、中、C、X
+const SQUARE_CLASS: [u8; 64] = {
+    let rows: [[u8; 8]; 4] = [
+        [0, 5, 1, 2, 2, 1, 5, 0],
+        [5, 7, 4, 4, 4, 4, 7, 5],
+        [1, 4, 3, 3, 3, 3, 4, 1],
+        [2, 4, 3, 3, 3, 3, 4, 2],
+    ];
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let r = i / 8;
+        let r = if r < 4 { r } else { 7 - r };
+        t[i] = rows[r][i % 8];
+        i += 1;
+    }
+    t
+};
+
 // 以下の内部関数は、探索したノード数などを戻り値で返さずに引数 stat へ足し込む。
 // 戻り値の SolveStat（u64 が2つ）を呼び出し元が 16 バイトのベクトルとして読むと、
 // 呼び出された側の 8 バイトずつの書き込みからのストアフォワーディングが効かずに待たされるため。
@@ -211,13 +235,24 @@ fn fastest_first<Eval: Evaluator>(
     let mut order = ArrayVec::<u32, MAX_FFS_NEXT>::new();
     // 子局面が共有置換表を引くなら、並べ替えているあいだにクラスタを読み込み始めておく
     let prefetch_children = popcnt(board.empty()) > solve_obj.params.res_cache_limit;
-    for (next, _pos) in board.next_iter_with_mobility(mobility) {
+    // 空きマスが奇数個の象限（4×4）のマスの集合。行、列の順に xor で畳むと、象限ごとの偶奇がビット 0・4・32・36 に残る
+    let odd_quadrants = {
+        let mut x = board.empty();
+        x ^= x >> 8;
+        x ^= x >> 16;
+        x ^= x >> 2;
+        x ^= x >> 1;
+        (x & 0x0000_0011_0000_0011).wrapping_mul(0x0F0F_0F0F)
+    };
+    for (next, hand) in board.next_iter_with_mobility(mobility) {
         if prefetch_children {
             solve_obj.res_cache.prefetch(next);
         }
         let next_mobility = next.mobility_bits();
         let weighted = weighted_mobility_from_bits(next_mobility);
-        order.push(((weighted as u32) << 8) | nexts.len() as u32);
+        let Hand::Play(pos) = hand else { unreachable!() };
+        let tie = ((!odd_quadrants >> pos) & 1) as u32 * FFS_P + SQUARE_CLASS[pos] as u32;
+        order.push(((weighted as u32 * FFS_M + tie) << 8) | nexts.len() as u32);
         nexts.push((next, next_mobility));
     }
     if popcnt(board.empty()) >= solve_obj.params.eval_mobility_ordering_limit {
