@@ -154,6 +154,8 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 fn bench_move_ordering(b: &mut Bencher) {
     // SolveObj の複製はスレッドごとの置換表を作り直すので重い。並べ替えだけを測るよう、複製せずに使い回す
     let mut obj = setup_for_test();
+    // 並べ替えの結果の置換表に当たると評価値探索を測れないので、1 エントリにして当たらないようにする
+    obj.ordering_cache = Arc::new(OrderingCache::new(1));
     let dataset = load_stress_test_set();
 
     b.iter(|| {
