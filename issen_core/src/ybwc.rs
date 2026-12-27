@@ -66,6 +66,10 @@ struct SplitState {
     pv_busy: bool,
     // pv_busy のあいだに null window を上回った手。開いた窓の探索が終わってから、新しい alpha で配り直す
     deferred: u32,
+    // ほかのスレッドが同じ局面を探索中だったので後回しにした手（remaining の部分集合）
+    busy: u32,
+    // 一度後回しにした手。次に取ったスレッドは、まだ探索中でもそのまま探索する
+    was_busy: u32,
 }
 
 // 1回のルート探索（ある局面の、事前パス1回か完全読み1回）の情報。
@@ -126,8 +130,11 @@ impl SplitPoint {
         if st.cut || st.remaining == 0 {
             return None;
         }
-        let index = st.remaining.trailing_zeros() as usize;
+        // ほかのスレッドが探索中の局面になる手は、ほかの手が無くなってから配る
+        let fresh = st.remaining & !st.busy;
+        let index = if fresh != 0 { fresh } else { st.remaining }.trailing_zeros() as usize;
         st.remaining &= !(1u32 << index);
+        st.busy &= !(1u32 << index);
         if st.remaining == 0 {
             self.exhausted.store(true, Ordering::Relaxed);
             self.uncount(shared, &mut st);
@@ -209,6 +216,9 @@ struct Shared {
     // 分割点の公開と、持ち主を起こす出来事のたびに増える。待っているスレッドが見る
     epoch: AtomicUsize,
     threads: Vec<OnceLock<Thread>>,
+    // 探索中の局面の印（局面と窓のハッシュ。0 は空き）。同じ局面を同時に探索しないように、手を配るときに見る。
+    // 衝突したら上書きするだけなので、見落としはあるが、探索の結果には影響しない
+    searching: Box<[AtomicU64]>,
     split_all: bool,
     // 閉じている分割点を、開いているものが無いときに手伝う
     help_closed: bool,
@@ -216,7 +226,46 @@ struct Shared {
     all_wait: usize,
 }
 
+const SEARCHING_SIZE: usize = 1 << 13;
+
+// 64 ビットをよく混ぜる（MurmurHash3 の仕上げ）
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+// 探索中の局面の印。局面と窓（と選択的探索のマージン）から作る。違う局面が同じ値になると、
+// 探索していない手を後回しにしてしまうので、しっかり混ぜる（乗算と xor だけでは、
+// 石が数個違うだけの祖先の局面と衝突することがあった）
+fn searching_key(root: &RootCtx, board: Board, alpha: i8) -> u64 {
+    let window = (alpha as u8 as u64) | (root.selective.map_or(0, |margin| margin as u32 as u64 + 1) << 8);
+    mix64(board.player ^ mix64(board.opponent ^ mix64(window))) | 1
+}
+
 impl Shared {
+    fn is_searching(&self, root: &RootCtx, board: Board, alpha: i8) -> bool {
+        let key = searching_key(root, board, alpha);
+        self.searching[(key >> 40) as usize % SEARCHING_SIZE].load(Ordering::Relaxed) == key
+    }
+
+    fn begin_searching(&self, root: &RootCtx, board: Board, alpha: i8) -> u64 {
+        let key = searching_key(root, board, alpha);
+        self.searching[(key >> 40) as usize % SEARCHING_SIZE].store(key, Ordering::Relaxed);
+        key
+    }
+
+    fn end_searching(&self, key: u64) {
+        let _ = self.searching[(key >> 40) as usize % SEARCHING_SIZE].compare_exchange(
+            key,
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
     fn unpark(&self, id: usize) {
         if let Some(t) = self.threads[id].get() {
             t.unpark();
@@ -417,6 +466,19 @@ fn flush_stats<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &SplitPoint
 fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoint>, index: usize, alpha: i8) -> bool {
     let (pos, next) = sp.moves[index];
     let beta = sp.beta;
+    if ctx.shared.is_searching(sp.root(), next, -alpha - 1) {
+        // 同じ局面を、ほかのスレッドが同じ窓で探索している（手順の前後で同じ局面になる場合など）。
+        // ほかに配る手があるなら、そちらを先にする。戻ってくるころには、置換表に結果が入っている
+        let mut st = sp.state.lock();
+        let bit = 1u32 << index;
+        if !st.cut && !st.dead && st.was_busy & bit == 0 && st.remaining & !st.busy != 0 {
+            st.running -= 1;
+            st.was_busy |= bit;
+            st.busy |= bit;
+            sp.requeue(&ctx.shared, &mut st, bit);
+            return true;
+        }
+    }
     // このスレッドが、窓を開いた探索の番を取った
     let mut pv = false;
     let result = (|| {
@@ -638,6 +700,8 @@ fn ybwc_body<Eval: Evaluator>(
                 pv_busy: false,
                 deferred: 0,
                 dead: false,
+                busy: 0,
+                was_busy: 0,
             }),
         })
     };
@@ -801,6 +865,27 @@ fn ybwc_body<Eval: Evaluator>(
 }
 
 fn ybwc_intro<Eval: Evaluator>(
+    ctx: &mut YBWCContext<'_, Eval>,
+    parent: Option<&Arc<SplitPoint>>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    node_type: NodeType,
+) -> Option<(i8, Option<Hand>)> {
+    // 探索しているあいだ、ほかのスレッドが同じ局面の手を後回しにできるよう、印をつける
+    let key = match parent.map(|parent| parent.root()).or(ctx.root.as_deref()) {
+        Some(root) => ctx.shared.begin_searching(root, board, alpha),
+        None => 0,
+    };
+    let res = ybwc_intro_impl(ctx, parent, board, (alpha, beta), passed, depth, node_type);
+    if key != 0 {
+        ctx.shared.end_searching(key);
+    }
+    res
+}
+
+fn ybwc_intro_impl<Eval: Evaluator>(
     ctx: &mut YBWCContext<'_, Eval>,
     parent: Option<&Arc<SplitPoint>>,
     board: Board,
@@ -975,6 +1060,7 @@ fn new_shared<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, num_threads: usize) -
         finished: AtomicBool::new(false),
         epoch: AtomicUsize::new(0),
         threads: (0..num_threads).map(|_| OnceLock::new()).collect(),
+        searching: (0..SEARCHING_SIZE).map(|_| AtomicU64::new(0)).collect(),
         split_all: solve_obj.params.ybwc_split_all,
         help_closed: solve_obj.params.ybwc_help_closed,
         cut_wait: solve_obj.params.ybwc_cut_wait,
