@@ -203,15 +203,25 @@ fn solve_2_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, st
 
 #[inline(always)]
 fn solve_3_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
-    small_node_nws(board, alpha, passed, stat, |next, alpha, stat| {
-        solve_2_nws(last_cache, next, alpha, false, stat)
-    })
+    small_node_nws(
+        board,
+        alpha,
+        passed,
+        stat,
+        #[inline(always)]
+        |next, alpha, stat| solve_2_nws(last_cache, next, alpha, false, stat),
+    )
 }
 
 fn solve_4_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
-    small_node_nws(board, alpha, passed, stat, |next, alpha, stat| {
-        solve_3_nws(last_cache, next, alpha, false, stat)
-    })
+    small_node_nws(
+        board,
+        alpha,
+        passed,
+        stat,
+        #[inline(always)]
+        |next, alpha, stat| solve_3_nws(last_cache, next, alpha, false, stat),
+    )
 }
 
 fn solve_4_open(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
