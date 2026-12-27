@@ -113,9 +113,8 @@ impl LastCache {
     }
 
     #[inline(always)]
-    fn solve_last_impl(&self, board: Board) -> (i8, usize) {
+    fn solve_last_impl(&self, board: Board, pos: usize) -> (i8, usize) {
         unsafe {
-            let pos = board.empty().trailing_zeros() as usize;
             let row = pos >> 3;
             let col = pos & 0b111;
             let row_bits = (board.player >> (row * 8)) & 0xff;
@@ -160,6 +159,12 @@ impl LastCache {
 
     #[inline(always)]
     pub fn solve_last(&self, board: Board) -> (i8, usize) {
-        self.solve_last_impl(board)
+        self.solve_last_impl(board, board.empty().trailing_zeros() as usize)
+    }
+
+    // pos は最後の空きマス（呼び出し側が知っているときに使う。盤面から求め直さない）
+    #[inline(always)]
+    pub fn solve_last_at(&self, board: Board, pos: usize) -> (i8, usize) {
+        self.solve_last_impl(board, pos)
     }
 }

@@ -137,15 +137,24 @@ fn solve_3(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool,
     })
 }
 
-// small_node の null window 版（窓は (alpha, alpha + 1)）。alpha を超えた手でそのまま返すので、窓の更新が要らない。
-// 手の順序・カットの条件・ノード数の数え方は small_node と同じ
+// 空き 2 の局面の null window 探索。2 つの空きマスの位置を先に求めておき、最後の 1 手にはその位置を渡す
+// （返したあとの盤面から空きマスを求め直さないので、表の参照が flip の結果を待たずに始まる）
 #[inline(always)]
-fn small_node_nws(
+fn solve_2_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
+    let empty = board.empty();
+    let first = empty.trailing_zeros() as usize;
+    let second = (63 - empty.leading_zeros()) as usize;
+    solve_2_nws_at(last_cache, board, alpha, passed, (first, second), stat)
+}
+
+#[inline(always)]
+fn solve_2_nws_at(
+    last_cache: &LastCache,
     board: Board,
     alpha: i8,
     passed: bool,
+    (first, second): (usize, usize),
     stat: &mut SolveStat,
-    mut child: impl FnMut(Board, i8, &mut SolveStat) -> i8,
 ) -> i8 {
     let mut board = board;
     let mut alpha = alpha;
@@ -155,10 +164,75 @@ fn small_node_nws(
         stat.node_count += 1;
         let mut res = -(BOARD_SIZE as i8);
         let mut moved = false;
-        let mut remain = board.empty();
-        while remain != 0 {
-            let pos = remain.trailing_zeros() as usize;
-            remain &= remain - 1;
+        macro_rules! try_move {
+            ($pos:expr, $last:expr) => {
+                let pos = $pos;
+                if NEIGHBOUR[pos] & board.opponent != 0 {
+                    let flip_bits = board.flip_unchecked(pos);
+                    if flip_bits != 0 {
+                        let next = Board {
+                            player: board.opponent ^ flip_bits,
+                            opponent: (board.player ^ flip_bits) | (1u64 << pos),
+                        };
+                        moved = true;
+                        let (score, node_count) = last_cache.solve_last_at(next, $last);
+                        stat.node_count += node_count;
+                        let value = -score;
+                        if value > alpha {
+                            return if negate { -value } else { value };
+                        }
+                        res = max(res, value);
+                    }
+                }
+            };
+        }
+        try_move!(first, second);
+        try_move!(second, first);
+        if !moved {
+            if passed {
+                res = board.score();
+            } else {
+                board = board.pass_unchecked();
+                alpha = -alpha - 1;
+                passed = true;
+                negate = !negate;
+                continue;
+            }
+        }
+        return if negate { -res } else { res };
+    }
+}
+
+// 空き 3・4 の局面の null window 探索。空きマスの位置（小さい順）を親から受け取り、子には残りの位置を渡す
+#[inline(always)]
+fn solve_3_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
+    let mut empty = board.empty();
+    let x0 = empty.trailing_zeros() as usize;
+    empty &= empty - 1;
+    let x1 = empty.trailing_zeros() as usize;
+    let x2 = (63 - empty.leading_zeros()) as usize;
+    solve_3_nws_at(last_cache, board, alpha, passed, [x0, x1, x2], stat)
+}
+
+#[inline(always)]
+fn solve_3_nws_at(
+    last_cache: &LastCache,
+    board: Board,
+    alpha: i8,
+    passed: bool,
+    squares: [usize; 3],
+    stat: &mut SolveStat,
+) -> i8 {
+    let mut board = board;
+    let mut alpha = alpha;
+    let mut passed = passed;
+    let mut negate = false;
+    loop {
+        stat.node_count += 1;
+        let mut res = -(BOARD_SIZE as i8);
+        let mut moved = false;
+        for i in 0..3 {
+            let pos = squares[i];
             if NEIGHBOUR[pos] & board.opponent == 0 {
                 continue;
             }
@@ -171,7 +245,9 @@ fn small_node_nws(
                 opponent: (board.player ^ flip_bits) | (1u64 << pos),
             };
             moved = true;
-            let value = -child(next, -alpha - 1, stat);
+            // i 番目を除いた残り（小さい順）
+            let rest = (squares[(i == 0) as usize], squares[1 + (i <= 1) as usize]);
+            let value = -solve_2_nws_at(last_cache, next, -alpha - 1, false, rest, stat);
             if value > alpha {
                 return if negate { -value } else { value };
             }
@@ -192,36 +268,62 @@ fn small_node_nws(
     }
 }
 
-#[inline(always)]
-fn solve_2_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
-    small_node_nws(board, alpha, passed, stat, |next, _, stat| {
-        let (score, node_count) = last_cache.solve_last(next);
-        stat.node_count += node_count;
-        score
-    })
-}
-
-#[inline(always)]
-fn solve_3_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
-    small_node_nws(
-        board,
-        alpha,
-        passed,
-        stat,
-        #[inline(always)]
-        |next, alpha, stat| solve_2_nws(last_cache, next, alpha, false, stat),
-    )
-}
-
-fn solve_4_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
-    small_node_nws(
-        board,
-        alpha,
-        passed,
-        stat,
-        #[inline(always)]
-        |next, alpha, stat| solve_3_nws(last_cache, next, alpha, false, stat),
-    )
+// empty は board の空きマス（呼び出し側が、打つ前の空きマスから求めて渡す。盤面から求めると flip の結果を待つことになる）
+fn solve_4_nws(last_cache: &LastCache, board: Board, empty: u64, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
+    let mut board = board;
+    let mut alpha = alpha;
+    let mut passed = passed;
+    let mut negate = false;
+    let mut empty = empty;
+    let x0 = empty.trailing_zeros() as usize;
+    empty &= empty - 1;
+    let x1 = empty.trailing_zeros() as usize;
+    empty &= empty - 1;
+    let x2 = empty.trailing_zeros() as usize;
+    let x3 = (63 - empty.leading_zeros()) as usize;
+    let squares = [x0, x1, x2, x3];
+    loop {
+        stat.node_count += 1;
+        let mut res = -(BOARD_SIZE as i8);
+        let mut moved = false;
+        for i in 0..4 {
+            let pos = squares[i];
+            if NEIGHBOUR[pos] & board.opponent == 0 {
+                continue;
+            }
+            let flip_bits = board.flip_unchecked(pos);
+            if flip_bits == 0 {
+                continue;
+            }
+            let next = Board {
+                player: board.opponent ^ flip_bits,
+                opponent: (board.player ^ flip_bits) | (1u64 << pos),
+            };
+            moved = true;
+            let rest = [
+                squares[(i == 0) as usize],
+                squares[1 + (i <= 1) as usize],
+                squares[2 + (i <= 2) as usize],
+            ];
+            let value = -solve_3_nws_at(last_cache, next, -alpha - 1, false, rest, stat);
+            if value > alpha {
+                return if negate { -value } else { value };
+            }
+            res = max(res, value);
+        }
+        if !moved {
+            if passed {
+                res = board.score();
+            } else {
+                board = board.pass_unchecked();
+                alpha = -alpha - 1;
+                passed = true;
+                negate = !negate;
+                continue;
+            }
+        }
+        return if negate { -res } else { res };
+    }
 }
 
 fn solve_4_open(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
@@ -233,7 +335,7 @@ fn solve_4_open(last_cache: &LastCache, board: Board, window: (i8, i8), passed: 
 #[inline(always)]
 fn solve_4(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
     if window.1 as i16 - window.0 as i16 == 1 {
-        solve_4_nws(last_cache, board, window.0, passed, stat)
+        solve_4_nws(last_cache, board, board.empty(), window.0, passed, stat)
     } else {
         solve_4_open(last_cache, board, window, passed, stat)
     }
@@ -322,6 +424,7 @@ fn static_order<Eval: Evaluator>(
     let small_child = child_rem <= 4 && (child_rem as i8) < solve_obj.params.static_ordering_limit;
     if small_child && child_rem == 4 && beta as i16 - alpha as i16 == 1 {
         // ふつうの場合（空き 5 の局面を null window で探索する）の専用の経路
+        let empty = board.empty();
         for mask in MASKS.iter() {
             let mut remain = mobility_bits & mask;
             while remain != 0 {
@@ -329,7 +432,14 @@ fn static_order<Eval: Evaluator>(
                 remain &= remain - 1;
                 let next = board.play_unchecked(pos);
                 pass = false;
-                let value = -solve_4_nws(&solve_obj.last_cache, next, -beta, false, stat);
+                let value = -solve_4_nws(
+                    &solve_obj.last_cache,
+                    next,
+                    empty ^ (1u64 << pos),
+                    -beta,
+                    false,
+                    stat,
+                );
                 if value > alpha {
                     return value;
                 }
