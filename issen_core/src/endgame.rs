@@ -137,10 +137,96 @@ fn solve_3(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool,
     })
 }
 
-fn solve_4(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
+// small_node の null window 版（窓は (alpha, alpha + 1)）。alpha を超えた手でそのまま返すので、窓の更新が要らない。
+// 手の順序・カットの条件・ノード数の数え方は small_node と同じ
+#[inline(always)]
+fn small_node_nws(
+    board: Board,
+    alpha: i8,
+    passed: bool,
+    stat: &mut SolveStat,
+    mut child: impl FnMut(Board, i8, &mut SolveStat) -> i8,
+) -> i8 {
+    let mut board = board;
+    let mut alpha = alpha;
+    let mut passed = passed;
+    let mut negate = false;
+    loop {
+        stat.node_count += 1;
+        let mut res = -(BOARD_SIZE as i8);
+        let mut moved = false;
+        let mut remain = board.empty();
+        while remain != 0 {
+            let pos = remain.trailing_zeros() as usize;
+            remain &= remain - 1;
+            if NEIGHBOUR[pos] & board.opponent == 0 {
+                continue;
+            }
+            let flip_bits = board.flip_unchecked(pos);
+            if flip_bits == 0 {
+                continue;
+            }
+            let next = Board {
+                player: board.opponent ^ flip_bits,
+                opponent: (board.player ^ flip_bits) | (1u64 << pos),
+            };
+            moved = true;
+            let value = -child(next, -alpha - 1, stat);
+            if value > alpha {
+                return if negate { -value } else { value };
+            }
+            res = max(res, value);
+        }
+        if !moved {
+            if passed {
+                res = board.score();
+            } else {
+                board = board.pass_unchecked();
+                alpha = -alpha - 1;
+                passed = true;
+                negate = !negate;
+                continue;
+            }
+        }
+        return if negate { -res } else { res };
+    }
+}
+
+#[inline(always)]
+fn solve_2_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
+    small_node_nws(board, alpha, passed, stat, |next, _, stat| {
+        let (score, node_count) = last_cache.solve_last(next);
+        stat.node_count += node_count;
+        score
+    })
+}
+
+#[inline(always)]
+fn solve_3_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
+    small_node_nws(board, alpha, passed, stat, |next, alpha, stat| {
+        solve_2_nws(last_cache, next, alpha, false, stat)
+    })
+}
+
+fn solve_4_nws(last_cache: &LastCache, board: Board, alpha: i8, passed: bool, stat: &mut SolveStat) -> i8 {
+    small_node_nws(board, alpha, passed, stat, |next, alpha, stat| {
+        solve_3_nws(last_cache, next, alpha, false, stat)
+    })
+}
+
+fn solve_4_open(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
     small_node(board, window, passed, stat, |next, window, stat| {
         solve_3(last_cache, next, window, false, stat)
     })
+}
+
+#[inline(always)]
+fn solve_4(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
+    if window.1 as i16 - window.0 as i16 == 1 {
+        solve_4_nws(last_cache, board, window.0, passed, stat)
+    } else {
+        solve_4_open(last_cache, board, window, passed, stat)
+    }
 }
 
 // 空きマスが少ない局面（naive の範囲）の探索。空きマス数 rem ごとの専用の関数に振り分ける
@@ -152,12 +238,15 @@ fn solve_small(
     rem: u32,
     stat: &mut SolveStat,
 ) -> i8 {
+    let nws = window.1 as i16 - window.0 as i16 == 1;
     match rem {
         1 => {
             let (score, node_count) = last_cache.solve_last(board);
             stat.node_count += node_count;
             score
         }
+        2 if nws => solve_2_nws(last_cache, board, window.0, passed, stat),
+        3 if nws => solve_3_nws(last_cache, board, window.0, passed, stat),
         2 => solve_2(last_cache, board, window, passed, stat),
         3 => solve_3(last_cache, board, window, passed, stat),
         _ => solve_4(last_cache, board, window, passed, stat),
@@ -221,6 +310,26 @@ fn static_order<Eval: Evaluator>(
     // 子局面の空きマスが 4 以下なら、振り分け（solve_inner_impl）を通さずに専用の関数を呼ぶ
     let child_rem = popcnt(board.empty()) as u32 - 1;
     let small_child = child_rem <= 4 && (child_rem as i8) < solve_obj.params.static_ordering_limit;
+    if small_child && child_rem == 4 && beta as i16 - alpha as i16 == 1 {
+        // ふつうの場合（空き 5 の局面を null window で探索する）の専用の経路
+        for mask in MASKS.iter() {
+            let mut remain = mobility_bits & mask;
+            while remain != 0 {
+                let pos = remain.trailing_zeros() as usize;
+                remain &= remain - 1;
+                let next = board.play_unchecked(pos);
+                pass = false;
+                let value = -solve_4_nws(&solve_obj.last_cache, next, -beta, false, stat);
+                if value > alpha {
+                    return value;
+                }
+                res = max(res, value);
+            }
+        }
+        if !pass {
+            return res;
+        }
+    }
     for mask in MASKS.iter() {
         let mut remain = mobility_bits & mask;
         while remain != 0 {
@@ -301,15 +410,31 @@ fn fastest_first<Eval: Evaluator>(
     let by_eval = rem >= solve_obj.params.eval_mobility_ordering_limit;
     let static_child =
         child_rem >= solve_obj.params.static_ordering_limit && child_rem < solve_obj.params.ffs_ordering_limit;
-    match (by_eval, static_child) {
-        (false, false) => fastest_first_impl::<Eval, false, false>(solve_obj, board, window, passed, mobility, stat),
-        (false, true) => fastest_first_impl::<Eval, false, true>(solve_obj, board, window, passed, mobility, stat),
-        (true, false) => fastest_first_impl::<Eval, true, false>(solve_obj, board, window, passed, mobility, stat),
-        (true, true) => fastest_first_impl::<Eval, true, true>(solve_obj, board, window, passed, mobility, stat),
+    // ほとんどの局面は null window で探索される。その専用版は、探索し直しの分岐を持たない
+    let nws = window.1 as i16 - window.0 as i16 == 1;
+    match (by_eval, static_child, nws) {
+        (false, false, true) => {
+            fastest_first_impl::<Eval, false, false, true>(solve_obj, board, window, passed, mobility, stat)
+        }
+        (false, true, true) => {
+            fastest_first_impl::<Eval, false, true, true>(solve_obj, board, window, passed, mobility, stat)
+        }
+        (false, false, false) => {
+            fastest_first_impl::<Eval, false, false, false>(solve_obj, board, window, passed, mobility, stat)
+        }
+        (false, true, false) => {
+            fastest_first_impl::<Eval, false, true, false>(solve_obj, board, window, passed, mobility, stat)
+        }
+        (true, false, _) => {
+            fastest_first_impl::<Eval, true, false, false>(solve_obj, board, window, passed, mobility, stat)
+        }
+        (true, true, _) => {
+            fastest_first_impl::<Eval, true, true, false>(solve_obj, board, window, passed, mobility, stat)
+        }
     }
 }
 
-fn fastest_first_impl<Eval: Evaluator, const BY_EVAL: bool, const STATIC_CHILD: bool>(
+fn fastest_first_impl<Eval: Evaluator, const BY_EVAL: bool, const STATIC_CHILD: bool, const NWS: bool>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
     (mut alpha, beta): (i8, i8),
@@ -458,7 +583,7 @@ fn fastest_first_impl<Eval: Evaluator, const BY_EVAL: bool, const STATIC_CHILD: 
         let key = order[i];
         let (next, next_mobility) = nexts[(key & 0xff) as usize];
         let child_eval = scores[(key & 0xff) as usize];
-        let child_res = negascout_impl((alpha, beta), !early && i == 0, |window| {
+        let mut search = |window: (i8, i8)| {
             if static_child {
                 static_order(solve_obj, next, window, false, Some(next_mobility), stat)
             } else if scored {
@@ -469,7 +594,13 @@ fn fastest_first_impl<Eval: Evaluator, const BY_EVAL: bool, const STATIC_CHILD: 
             } else {
                 solve_inner_impl(solve_obj, next, window, false, Some(next_mobility), stat)
             }
-        });
+        };
+        let child_res = if NWS {
+            // 窓は (alpha, alpha + 1) のまま変わらない（alpha を超えたらカット）
+            search((-beta, -alpha))
+        } else {
+            negascout_impl((alpha, beta), !early && i == 0, search)
+        };
         res = max(res, -child_res);
         alpha = max(alpha, res);
         if alpha >= beta {
