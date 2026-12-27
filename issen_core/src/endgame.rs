@@ -15,6 +15,10 @@ use std::cmp::max;
 const FFS_M: u32 = 16;
 const FFS_P: u32 = 8;
 
+// fastest-first で、相手の weighted mobility がこの値以下の子局面が見つかったら、残りを作る前に探索する。
+// 2 以上にすると、もっと良い手を見逃してノードが増える（2 で +10%）
+const FFS_EARLY_MOBILITY: i8 = 1;
+
 // マスの種類（小さいほど先に試す）: 隅、A、B、中、C、X
 const SQUARE_CLASS: [u8; 64] = {
     let rows: [[u8; 8]; 4] = [
@@ -44,52 +48,120 @@ fn near_leaf<Eval: Evaluator>(solve_obj: &mut SolveObj<Eval>, board: Board, stat
     score
 }
 
-// 空きマスが少ない局面（naive の範囲）の探索。空きマス数 rem を引数で受け取り、
-// solve_inner_impl を経由せずに自分自身を呼ぶ。手の順序は naive と同じ
+// 各マスの周囲 8 マス。ここに相手の石が無ければ、そのマスには打てない（flip を計算するまでもない）
+const NEIGHBOUR: [u64; 64] = {
+    let mut t = [0u64; 64];
+    let mut pos = 0;
+    while pos < 64 {
+        let b = 1u64 << pos;
+        let h = b & 0x7E7E_7E7E_7E7E_7E7E;
+        let l = b & 0xFEFE_FEFE_FEFE_FEFE;
+        let r = b & 0x7F7F_7F7F_7F7F_7F7F;
+        let _ = h;
+        t[pos] = (l >> 1) | (r << 1) | (b << 8) | (b >> 8) | (l << 7) | (l >> 9) | (r << 9) | (r >> 7);
+        pos += 1;
+    }
+    t
+};
+
+// 空きマスが 2〜4 個の局面 1 つ分の処理。打てる手を順に試し、子局面の探索は child に任せる。
+// パスは再帰せずにその場で手番を入れ替える（呼び出し側へインライン展開できるようにするため）。
+// 手の順序とノード数の数え方は、以前の再帰版と同じ
+#[inline(always)]
+fn small_node(
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    stat: &mut SolveStat,
+    mut child: impl FnMut(Board, (i8, i8), &mut SolveStat) -> i8,
+) -> i8 {
+    let mut board = board;
+    let (mut alpha, mut beta) = (alpha, beta);
+    let mut passed = passed;
+    let mut negate = false;
+    loop {
+        stat.node_count += 1;
+        let mut res = -(BOARD_SIZE as i8);
+        let mut moved = false;
+        let mut remain = board.empty();
+        while remain != 0 {
+            let pos = remain.trailing_zeros() as usize;
+            remain &= remain - 1;
+            if NEIGHBOUR[pos] & board.opponent == 0 {
+                continue;
+            }
+            let flip_bits = board.flip_unchecked(pos);
+            if flip_bits == 0 {
+                continue;
+            }
+            let next = Board {
+                player: board.opponent ^ flip_bits,
+                opponent: (board.player ^ flip_bits) | (1u64 << pos),
+            };
+            moved = true;
+            let child_res = child(next, (-beta, -alpha), stat);
+            res = max(res, -child_res);
+            alpha = max(alpha, res);
+            if alpha >= beta {
+                break;
+            }
+        }
+        if !moved {
+            if passed {
+                res = board.score();
+            } else {
+                board = board.pass_unchecked();
+                (alpha, beta) = (-beta, -alpha);
+                passed = true;
+                negate = !negate;
+                continue;
+            }
+        }
+        return if negate { -res } else { res };
+    }
+}
+
+#[inline(always)]
+fn solve_2(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
+    small_node(board, window, passed, stat, |next, _, stat| {
+        let (score, node_count) = last_cache.solve_last(next);
+        stat.node_count += node_count;
+        score
+    })
+}
+
+#[inline(always)]
+fn solve_3(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
+    small_node(board, window, passed, stat, |next, window, stat| {
+        solve_2(last_cache, next, window, false, stat)
+    })
+}
+
+fn solve_4(last_cache: &LastCache, board: Board, window: (i8, i8), passed: bool, stat: &mut SolveStat) -> i8 {
+    small_node(board, window, passed, stat, |next, window, stat| {
+        solve_3(last_cache, next, window, false, stat)
+    })
+}
+
+// 空きマスが少ない局面（naive の範囲）の探索。空きマス数 rem ごとの専用の関数に振り分ける
 fn solve_small(
     last_cache: &LastCache,
     board: Board,
-    (mut alpha, beta): (i8, i8),
+    window: (i8, i8),
     passed: bool,
     rem: u32,
     stat: &mut SolveStat,
 ) -> i8 {
-    if rem == 1 {
-        let (score, node_count) = last_cache.solve_last(board);
-        stat.node_count += node_count;
-        return score;
-    }
-    stat.node_count += 1;
-    let mut res = -(BOARD_SIZE as i8);
-    let mut pass = true;
-    let mut remain = board.empty();
-    while remain != 0 {
-        let pos = remain.trailing_zeros() as usize;
-        remain &= remain - 1;
-        let flip_bits = board.flip_unchecked(pos);
-        if flip_bits == 0 {
-            continue;
+    match rem {
+        1 => {
+            let (score, node_count) = last_cache.solve_last(board);
+            stat.node_count += node_count;
+            score
         }
-        let next = Board {
-            player: board.opponent ^ flip_bits,
-            opponent: (board.player ^ flip_bits) | (1u64 << pos),
-        };
-        pass = false;
-        let child_res = solve_small(last_cache, next, (-beta, -alpha), false, rem - 1, stat);
-        res = max(res, -child_res);
-        alpha = max(alpha, res);
-        if alpha >= beta {
-            return res;
-        }
+        2 => solve_2(last_cache, board, window, passed, stat),
+        3 => solve_3(last_cache, board, window, passed, stat),
+        _ => solve_4(last_cache, board, window, passed, stat),
     }
-    if pass {
-        if passed {
-            return board.score();
-        }
-        let passed_board = board.pass_unchecked();
-        return -solve_small(last_cache, passed_board, (-beta, -alpha), true, rem, stat);
-    }
-    res
 }
 
 fn naive<Eval: Evaluator>(
@@ -146,6 +218,9 @@ fn static_order<Eval: Evaluator>(
         0x42C3_0000_0000_C342, // C + X
     ];
     let mobility_bits = mobility.unwrap_or_else(|| board.mobility_bits());
+    // 子局面の空きマスが 4 以下なら、振り分け（solve_inner_impl）を通さずに専用の関数を呼ぶ
+    let child_rem = popcnt(board.empty()) as u32 - 1;
+    let small_child = child_rem <= 4 && (child_rem as i8) < solve_obj.params.static_ordering_limit;
     for mask in MASKS.iter() {
         let mut remain = mobility_bits & mask;
         while remain != 0 {
@@ -153,7 +228,18 @@ fn static_order<Eval: Evaluator>(
             remain = remain & (remain - 1);
             let next = board.play_unchecked(pos);
             pass = false;
-            let child_res = solve_inner_impl(solve_obj, next, (-beta, -alpha), false, None, stat);
+            let child_res = if small_child {
+                solve_small(
+                    &solve_obj.last_cache,
+                    next,
+                    (-beta, -alpha),
+                    false,
+                    child_rem,
+                    stat,
+                )
+            } else {
+                solve_inner_impl(solve_obj, next, (-beta, -alpha), false, None, stat)
+            };
             res = max(res, -child_res);
             alpha = max(alpha, res);
             if alpha >= beta {
@@ -179,39 +265,19 @@ fn static_order<Eval: Evaluator>(
     res
 }
 
-// next_mobility: 分かっていれば next.mobility_bits() の値
-fn negascout_impl<Eval: Evaluator>(
-    solve_obj: &mut SolveObj<Eval>,
-    next: Board,
-    (alpha, beta): (i8, i8),
-    is_first: bool,
-    next_mobility: Option<u64>,
-    stat: &mut SolveStat,
-) -> i8 {
+// 子局面を negascout で探索する。search は、窓（子局面の手番から見たもの）を受け取って子局面を探索する
+#[inline(always)]
+fn negascout_impl((alpha, beta): (i8, i8), is_first: bool, mut search: impl FnMut((i8, i8)) -> i8) -> i8 {
     if is_first {
-        solve_inner_impl(solve_obj, next, (-beta, -alpha), false, next_mobility, stat)
+        search((-beta, -alpha))
     } else {
-        let res = solve_inner_impl(
-            solve_obj,
-            next,
-            (-alpha - 1, -alpha),
-            false,
-            next_mobility,
-            stat,
-        );
+        let res = search((-alpha - 1, -alpha));
         let mut neg_result = -res;
         if neg_result >= beta {
             return res;
         }
         if neg_result > alpha {
-            let res2 = solve_inner_impl(
-                solve_obj,
-                next,
-                (-beta, -neg_result),
-                false,
-                next_mobility,
-                stat,
-            );
+            let res2 = search((-beta, -neg_result));
             neg_result = -res2;
         }
         -neg_result
@@ -244,18 +310,80 @@ fn fastest_first<Eval: Evaluator>(
         x ^= x >> 1;
         (x & 0x0000_0011_0000_0011).wrapping_mul(0x0F0F_0F0F)
     };
-    for (next, hand) in board.next_iter_with_mobility(mobility) {
+    let rem = popcnt(board.empty());
+    // 子局面が静的な順序で探索する空きマス数なら、振り分け（solve_inner_impl）を通さずに呼ぶ
+    let child_rem = rem - 1;
+    let static_child =
+        child_rem >= solve_obj.params.static_ordering_limit && child_rem < solve_obj.params.ffs_ordering_limit;
+    // 着手可能数だけで並べる局面では、相手の weighted mobility がこの値以下の子局面が見つかったら、
+    // 残りの子局面を作る前にそれを探索する。カットすれば、残りの flip と着手可能位置の計算が要らない
+    let early_limit: i8 = if rem < solve_obj.params.eval_mobility_ordering_limit {
+        FFS_EARLY_MOBILITY
+    } else {
+        -1
+    };
+    let mut remain = mobility;
+    let mut early = false;
+    while remain != 0 {
+        let pos = remain.trailing_zeros() as usize;
+        remain &= remain - 1;
+        let next = board.play_unchecked(pos);
         if prefetch_children {
             solve_obj.res_cache.prefetch(next);
         }
         let next_mobility = next.mobility_bits();
         let weighted = weighted_mobility_from_bits(next_mobility);
-        let Hand::Play(pos) = hand else { unreachable!() };
         let tie = ((!odd_quadrants >> pos) & 1) as u32 * FFS_P + SQUARE_CLASS[pos] as u32;
         order.push(((weighted as u32 * FFS_M + tie) << 8) | nexts.len() as u32);
         nexts.push((next, next_mobility));
+        if weighted <= early_limit {
+            early = true;
+            break;
+        }
     }
-    if popcnt(board.empty()) >= solve_obj.params.eval_mobility_ordering_limit {
+    let mut res = -(BOARD_SIZE as i8);
+    stat.node_count += 1;
+    if early {
+        let index = nexts.len() - 1;
+        let (next, next_mobility) = nexts[index];
+        let child_res = if static_child {
+            static_order(
+                solve_obj,
+                next,
+                (-beta, -alpha),
+                false,
+                Some(next_mobility),
+                stat,
+            )
+        } else {
+            solve_inner_impl(
+                solve_obj,
+                next,
+                (-beta, -alpha),
+                false,
+                Some(next_mobility),
+                stat,
+            )
+        };
+        res = -child_res;
+        alpha = max(alpha, res);
+        if alpha >= beta {
+            return res;
+        }
+        order.pop();
+        while remain != 0 {
+            let pos = remain.trailing_zeros() as usize;
+            remain &= remain - 1;
+            let next = board.play_unchecked(pos);
+            let next_mobility = next.mobility_bits();
+            let weighted = weighted_mobility_from_bits(next_mobility);
+            let tie = ((!odd_quadrants >> pos) & 1) as u32 * FFS_P + SQUARE_CLASS[pos] as u32;
+            order.push(((weighted as u32 * FFS_M + tie) << 8) | nexts.len() as u32);
+            nexts.push((next, next_mobility));
+        }
+        order.sort_unstable();
+    }
+    if rem >= solve_obj.params.eval_mobility_ordering_limit {
         // 子局面の評価値（相手から見た値なので小さいほどよい）に、相手の weighted mobility を
         // 1 あたり EVAL_MOBILITY_WEIGHT 石として加点して並べる。
         // キーの上位がスコア（負にならないようずらす）、下位 8 ビットが nexts の添字
@@ -272,19 +400,24 @@ fn fastest_first<Eval: Evaluator>(
             *key = ((score as u32) << 8) | idx as u32;
         }
     }
-    order.sort_unstable();
-    let mut res = -(BOARD_SIZE as i8);
-    stat.node_count += 1;
-    for (i, &key) in order.iter().enumerate() {
+    // カットはほとんど最初の手で起こるので、まずキーが最小の手だけを先頭に出し、
+    // カットしなかったときに残りを並べる（キーは一意なので、全体をソートしたのと同じ順序になる）
+    if !early && let Some(first) = (0..order.len()).min_by_key(|&i| order[i]) {
+        order.swap(0, first);
+    }
+    for i in 0..order.len() {
+        if !early && i == 1 {
+            order[1..].sort_unstable();
+        }
+        let key = order[i];
         let (next, next_mobility) = nexts[(key & 0xff) as usize];
-        let child_res = negascout_impl(
-            solve_obj,
-            next,
-            (alpha, beta),
-            i == 0,
-            Some(next_mobility),
-            stat,
-        );
+        let child_res = negascout_impl((alpha, beta), !early && i == 0, |window| {
+            if static_child {
+                static_order(solve_obj, next, window, false, Some(next_mobility), stat)
+            } else {
+                solve_inner_impl(solve_obj, next, window, false, Some(next_mobility), stat)
+            }
+        });
         res = max(res, -child_res);
         alpha = max(alpha, res);
         if alpha >= beta {
@@ -330,7 +463,9 @@ fn move_ordering_by_eval<Eval: Evaluator>(
     let mut best = None;
     stat.node_count += 1;
     for (i, &(pos, next)) in v.iter().enumerate() {
-        let child_res = negascout_impl(solve_obj, next, (alpha, beta), i == 0, None, stat);
+        let child_res = negascout_impl((alpha, beta), i == 0, |window| {
+            solve_inner_impl(solve_obj, next, window, false, None, stat)
+        });
         if -child_res > res {
             res = -child_res;
             best = Some(pos);
