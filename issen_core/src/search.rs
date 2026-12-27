@@ -113,6 +113,17 @@ pub struct SearchParams {
     /// このパスは並べ替えの評価値探索が直列につながっていて、仕事は数スレッド分しか無い。
     /// 全スレッドで手伝うと、起こす手間と SMT の相方の分だけ遅くなる（32 スレッドで、8 にすると 4 割短い）
     pub selective_eval_pass_threads: usize,
+    /// 評価値が窓からこの石数以上離れた局面では、並べ替えの手間を省く。上に離れていれば最初の手で
+    /// たいていカットでき、下に離れていれば全部の手を探索するので順序が効かない。127 なら省かない（既定）。
+    /// - 完全読みの、評価値探索で並べる局面（浅いほうから順に深くする）: ある深さの値が離れていたら、
+    ///   それより深い探索をしない。窓に近い局面は、事前パスが探索して最善手を hint_cache に残していることが多い。
+    ///   事前パスでは、深い探索の値を打ち切りの見積もりに使うので、この値によらず最後まで探索する
+    /// - 逐次探索の、子局面の評価値と着手可能数で並べる局面（空きマス `eval_mobility_ordering_limit` 以上）:
+    ///   親が求めたこの局面の評価値が離れていたら、着手可能数だけで並べる
+    ///
+    /// 評価 1 回が重い PatternMLP では、6 にすると 25 石空きで 4〜8%、FFO #40-59 で約 11% 速い（ノードは 6〜20% 増える）。
+    /// パターン評価では、評価が安いので、ノードが増える分だけ遅くなる
+    pub ordering_far: i8,
     /// 事前パスを行ったとき、完全読みのルートの窓を事前パスの値の周りに絞る（`aspiration_window`）。
     /// 外れたら、残りの側を探索し直す。事前パスが悪い手を最善手と同点に見積もって先頭に残しても、
     /// その手の正確な値を求めずに済む（FFO #57 はどちらの手が残るかが実行ごとに変わり、完全読みが約 1G か約 11G ノードになっていた）
@@ -148,6 +159,7 @@ impl Default for SearchParams {
             selective_parallel_empties_limit: 14,
             selective_eval_passes: 1,
             selective_eval_pass_threads: 8,
+            ordering_far: 127,
             aspiration: true,
             pin_threads: true,
         }
@@ -186,6 +198,9 @@ pub struct SolveObj<Eval: Evaluator> {
     // 事前パスで、空きマスが eval_ordering_limit 未満の局面の値を評価値で代える（SearchParams::selective_eval_passes）。
     // このときの値は正確でないので、res_cache にもスレッドごとの置換表にも書かない
     pub(crate) eval_leaf: bool,
+    // 逐次探索で、親が子局面を探索する直前に入れる、その子局面の評価値（子局面の手番から見た値。無ければ i16::MIN）。
+    // 子局面は、これが窓から遠ければ評価値による並べ替えを省く（SearchParams::ordering_far）
+    pub(crate) node_eval: i16,
     // 並べ替えの結果の置換表
     pub ordering_cache: Arc<OrderingCache>,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
@@ -236,6 +251,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             abort_probe: None,
             hint_generation: self.hint_generation,
             eval_leaf: self.eval_leaf,
+            node_eval: i16::MIN,
             ordering_cache: self.ordering_cache.clone(),
             ordering_searcher: self.ordering_searcher.clone(),
             deadline: self.deadline,
@@ -294,6 +310,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             abort_probe: None,
             hint_generation: 0,
             eval_leaf: false,
+            node_eval: i16::MIN,
             ordering_cache: Arc::new(OrderingCache::new(ORDERING_CACHE_SIZE)),
             ordering_searcher,
             deadline: None,
@@ -625,11 +642,14 @@ fn move_to_front(result: &mut [(Hand, Board)], old_best: Option<Hand>) {
 }
 
 /// 手を、よさそうな順に並べて返す。old_best（置換表の最善手）があれば先頭にする。
-/// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）
+/// window は探索の窓（石数）。
+/// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）。
+/// 完全読みで浅い探索のところで止めたときは、その深さの値
 pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
     old_best: Option<Hand>,
+    window: (i8, i8),
 ) -> (ArrayVec<(Hand, Board), MAX_NEXT_COUNT>, Option<i16>) {
     // 並べ替えは局面だけで決まる。前のパスなどで並べ替えた局面なら、評価値探索をやり直さない
     if let Some((mut result, estimate)) = solve_obj.ordering_cache.get(board) {
@@ -684,6 +704,8 @@ pub fn move_ordering_impl<Eval: Evaluator>(
     // 並べ替えのキー: 上位がスコア、下位 8 ビットが order での位置。
     // 位置が一意なので、同じスコアの手は前の順序のまま並ぶ（安定ソートと同じ順序になる）
     let mut keys = ArrayVec::<i32, MAX_NEXT_COUNT>::new();
+    // 最後の深さまで探索した（途中で止めた結果は、ordering_cache に入れない）
+    let mut complete = true;
     for think_depth in min_depth..=max_depth {
         if think_depth == 0 {
             // 深さ 0 の探索は評価値そのもの。親局面からの差分でまとめて評価する
@@ -727,6 +749,22 @@ pub fn move_ordering_impl<Eval: Evaluator>(
         for (o, &key) in order.iter_mut().zip(keys.iter()) {
             *o = prev_order[(key & 0xff) as usize];
         }
+        // 完全読みでは、この深さの評価値が窓から離れていたら、深い探索で並べ直さない。
+        // 上に離れていれば今の先頭の手でたいていカットでき、下に離れていれば全部の手を探索するので順序が効かない。
+        // 窓に近い局面は、事前パスが探索して最善手を hint_cache に残していることが多い。
+        // 事前パスでは、深い探索の値を打ち切りの見積もりに使うので、最後まで探索する
+        if solve_obj.selective.is_none()
+            && think_depth < max_depth
+            && let Some(&worst) = scores[..children.len()].iter().min()
+        {
+            let estimate = -(worst as i32);
+            let scale = score_scale as i32;
+            let far = solve_obj.params.ordering_far as i32;
+            if estimate >= (window.1 as i32 + far) * scale || estimate <= (window.0 as i32 - far) * scale {
+                complete = false;
+                break;
+            }
+        }
     }
     let mut result: ArrayVec<(Hand, Board), MAX_NEXT_COUNT> = order
         .iter()
@@ -742,7 +780,9 @@ pub fn move_ordering_impl<Eval: Evaluator>(
         result.truncate(count);
     }
     let estimate = scores[..children.len()].iter().min().map(|&score| -score);
-    if let Some(estimate) = estimate {
+    if let Some(estimate) = estimate
+        && complete
+    {
         solve_obj.ordering_cache.put(board, &result, estimate);
     }
     move_to_front(&mut result, old_best);

@@ -76,6 +76,10 @@ selective_parallel_empties_limit = 14
 selective_eval_passes = 1
 # そのパスを手伝うスレッド数の上限（0 なら制限しない）
 selective_eval_pass_threads = 8
+# 評価値が窓からこの石数以上離れた局面では、並べ替えの手間を省く（127 なら省かない）。
+# 完全読みの評価値探索で並べる局面では浅い探索で止め、空き 13〜14 の局面では着手可能数だけで並べる。
+# 評価 1 回が重い PatternMLP では 6 が速い（configs/pattern-mlp.toml）
+ordering_far = 127
 # 事前パスを行ったとき、完全読みのルートの窓を事前パスの値の周り（偶数なら ±1、奇数なら ±2）に絞り、
 # 外れたら残りの側を探索し直す。事前パスが悪い手を先頭に残したときの大きな無駄（FFO #57 など）を防ぐ
 aspiration = true
