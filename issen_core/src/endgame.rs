@@ -175,7 +175,7 @@ fn solve_2_nws_at(
                             opponent: (board.player ^ flip_bits) | (1u64 << pos),
                         };
                         moved = true;
-                        let (score, node_count) = last_cache.solve_last_at(next, $last);
+                        let (score, node_count) = last_cache.solve_last_nws(next, $last, -alpha - 1);
                         stat.node_count += node_count;
                         let value = -score;
                         if value > alpha {
