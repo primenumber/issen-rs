@@ -810,7 +810,12 @@ fn ybwc_intro<Eval: Evaluator>(
     node_type: NodeType,
 ) -> Option<(i8, Option<Hand>)> {
     let rem = popcnt(board.empty());
-    if depth >= ctx.solve_obj.params.parallel_depth_limit || rem < ctx.solve_obj.params.parallel_empties_limit {
+    let limit = if ctx.solve_obj.selective.is_some() {
+        ctx.solve_obj.params.selective_parallel_empties_limit
+    } else {
+        ctx.solve_obj.params.parallel_empties_limit
+    };
+    if depth >= ctx.solve_obj.params.parallel_depth_limit || rem < limit {
         // 逐次探索の途中でも、祖先の分割点がカットされたら打ち切る。
         // parent はこの呼び出しのあいだ生きているので、アドレスで渡す
         ctx.solve_obj.abort_probe = parent.map(|parent| {

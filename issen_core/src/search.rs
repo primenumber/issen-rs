@@ -99,6 +99,10 @@ pub struct SearchParams {
     pub selective_margins: Vec<i8>,
     /// ルートの空きマスがこれ以上のときだけ事前パスを行う
     pub selective_min_empties: i8,
+    /// 事前パスで、空きマスがこれ未満の局面を逐次探索で解く（完全読みの `parallel_empties_limit` に当たる）。
+    /// 事前パスは木が細く、直列につながった部分が時間を決めるので、逐次に解く単位を小さくして待ちを減らす。
+    /// 逐次探索に入ると打ち切り（マージン）が効かなくなるので、値を変えると事前パスの結果も少し変わる
+    pub selective_parallel_empties_limit: i8,
     /// 事前パスを行ったとき、完全読みのルートの窓を事前パスの値の周りに絞る（`aspiration_window`）。
     /// 外れたら、残りの側を探索し直す。事前パスが悪い手を最善手と同点に見積もって先頭に残しても、
     /// その手の正確な値を求めずに済む（FFO #57 はどちらの手が残るかが実行ごとに変わり、完全読みが約 1G か約 11G ノードになっていた）
@@ -131,6 +135,7 @@ impl Default for SearchParams {
             static_ordering_limit: 5,
             selective_margins: vec![4, 8, 16],
             selective_min_empties: 24,
+            selective_parallel_empties_limit: 14,
             aspiration: true,
             pin_threads: true,
         }
@@ -497,7 +502,8 @@ pub fn update_upper<Eval: Evaluator>(
 }
 
 /// 事前パスで、局面の評価値探索の値 estimate（手番側から見た値）が null window (alpha, alpha + 1) から
-/// マージン以上離れていたら、探索せずに返す結果
+/// マージン以上離れていたら、探索せずに返す結果。窓の端ではなく、同じ評価値で打ち切れる限界の値を返す（fail-soft）。
+/// PV の局面で見積もりの窓を使って先に探索した結果が、見積もりが外れても置換表の上下界として使える
 pub fn selective_cut<Eval: Evaluator>(
     solve_obj: &SolveObj<Eval>,
     estimate: i16,
@@ -509,10 +515,17 @@ pub fn selective_cut<Eval: Evaluator>(
     }
     let scale = solve_obj.evaluator.score_scale() as i32;
     let estimate = estimate as i32;
+    let limit = BOARD_SIZE as i32;
     if estimate >= beta as i32 * scale + margin {
-        Some(beta)
+        // 同じ評価値なら、窓がここまで高くても打ち切る。その限界の値を下界として返す（fail-soft）。
+        // 見積もりの窓で先に探索した結果が、あとで窓がずれても置換表の上下界として使える
+        Some(
+            (estimate - margin)
+                .div_euclid(scale)
+                .clamp(beta as i32, limit) as i8,
+        )
     } else if estimate <= alpha as i32 * scale - margin {
-        Some(alpha)
+        Some((-(-(estimate + margin)).div_euclid(scale)).clamp(-limit, alpha as i32) as i8)
     } else {
         None
     }
@@ -797,6 +810,9 @@ static HINT_GENERATION: AtomicU32 = AtomicU32::new(0);
 
 // 完全読みの前に、選択的探索（事前パス）で hint_cache に最善手を入れておく。
 // 戻り値は事前パスの統計と、最後のパスが求めたルートの値（事前パスを行わなければ None）
+// 2 回目以降の事前パスで、ルートの窓を前のパスの値の周りに絞る幅（石数）
+const PRE_PASS_ASPIRATION_WIDTH: i8 = 2;
+
 fn selective_pre_passes<Eval: Evaluator>(
     searcher: &mut impl RootSearch<Eval>,
     board: Board,
@@ -815,8 +831,24 @@ fn selective_pre_passes<Eval: Evaluator>(
         solve_obj.hint_generation = HINT_GENERATION
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
-        let (res, _, pass_stat) = searcher.search(board, (alpha, beta), passed, depth, false);
+        // 2 回目以降は、前のパスの値の周りに窓を絞る（外れたら元の窓で探索し直す）。
+        // 窓が広いと、PV の局面が増えて、打ち切りの効かない探索が増える
+        let mut window = (alpha, beta);
+        if searcher.solve_obj().params.aspiration
+            && let Some(v) = value
+        {
+            window = (
+                max(alpha, v.saturating_sub(PRE_PASS_ASPIRATION_WIDTH)),
+                min(beta, v.saturating_add(PRE_PASS_ASPIRATION_WIDTH)),
+            );
+        }
+        let (mut res, _, pass_stat) = searcher.search(board, window, passed, depth, false);
         stat.merge(pass_stat);
+        if window != (alpha, beta) && (res <= window.0 || res >= window.1) {
+            let (res2, _, pass_stat) = searcher.search(board, (alpha, beta), passed, depth, false);
+            stat.merge(pass_stat);
+            res = res2;
+        }
         value = Some(res);
     }
     searcher.solve_obj().selective = None;
@@ -893,6 +925,15 @@ fn solve_parallel<Eval: Evaluator>(
     depth: i8,
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
+    if solve_obj.params.parallel_algorithm == ParallelAlgorithm::Ybwc {
+        // 事前パスから完全読みまでを、スレッドを1回動かすあいだに続けて行う。
+        // 探索のたびに全スレッドを起こして止めると、そのたびに起こす時間と止まるのを待つ時間がかかる
+        return ybwc_batch(solve_obj, num_threads, 1, |_, searcher| {
+            solve_sequence(searcher, board, (alpha, beta), passed, depth)
+        })
+        .pop()
+        .unwrap();
+    }
     let mut searcher = Standalone {
         solve_obj,
         num_threads,

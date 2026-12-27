@@ -64,6 +64,7 @@ async fn worker_body() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         static_ordering_limit: 5,
         selective_margins: Vec::new(),
         selective_min_empties: 20,
+        selective_parallel_empties_limit: 15,
         aspiration: false,
         pin_threads: false,
     };
