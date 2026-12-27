@@ -641,13 +641,16 @@ pub fn move_ordering_impl<Eval: Evaluator>(
     let mut bonus = [0i16; MAX_NEXT_COUNT];
     for (b, &(_, mobility)) in bonus.iter_mut().zip(children.iter()) {
         let mobility_score = popcnt(mobility) as i16;
-        *b = if rem < 18 {
-            mobility_score * score_scale
+        // 1手あたりの石数。空きマスが少ない局面ほど重くする。
+        // 以前はこの 4 分の 1 だった（full-25 の先頭200問の1スレッドで、4 倍にすると時間 −11%（パターン評価は −9%））
+        let stones = if rem < 18 {
+            4
         } else if rem < 22 {
-            mobility_score * score_scale / 2
+            2
         } else {
-            mobility_score * score_scale / 4
+            1
         };
+        *b = mobility_score * score_scale * stones;
     }
     // 現在の手の順序（children の添字）。反復のたびにその深さの探索結果で並べ替える
     let mut order: ArrayVec<u8, MAX_NEXT_COUNT> = (0..children.len() as u8).collect();
