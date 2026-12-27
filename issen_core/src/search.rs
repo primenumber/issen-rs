@@ -171,6 +171,8 @@ pub struct SolveObj<Eval: Evaluator> {
     pub(crate) abort_probe: Option<(usize, fn(usize) -> bool)>,
     // 事前パスごとに変える番号。hint_cache の上下界は、同じ番号のパスが書いたものだけを使う
     pub hint_generation: u32,
+    // 並べ替えの結果の置換表
+    pub ordering_cache: Arc<OrderingCache>,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
     // 子局面ごとに作ると evaluator と eval_cache の Arc を clone することになり、
     // 全スレッドが同じ参照カウントのキャッシュラインに書き込んで、スレッド数が多いときに NPS が落ちる。
@@ -218,6 +220,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             stopped: false,
             abort_probe: None,
             hint_generation: self.hint_generation,
+            ordering_cache: self.ordering_cache.clone(),
             ordering_searcher: self.ordering_searcher.clone(),
             deadline: self.deadline,
             pool: None,
@@ -240,6 +243,7 @@ fn sync_worker<Eval: Evaluator>(worker: &mut SolveObj<Eval>, master: &SolveObj<E
     sync_arc(&mut worker.ordering_evaluator, &master.ordering_evaluator);
     sync_arc(&mut worker.last_cache, &master.last_cache);
     sync_arc(&mut worker.hint_cache, &master.hint_cache);
+    sync_arc(&mut worker.ordering_cache, &master.ordering_cache);
     worker.params.clone_from(&master.params);
     worker.cache_generation = master.cache_generation;
     worker.selective = master.selective;
@@ -272,6 +276,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             stopped: false,
             abort_probe: None,
             hint_generation: 0,
+            ordering_cache: Arc::new(OrderingCache::new(ORDERING_CACHE_SIZE)),
             ordering_searcher,
             deadline: None,
             pool: None,
@@ -618,11 +623,25 @@ pub const MAX_NEXT_COUNT: usize = 32;
 
 /// 手を、よさそうな順に並べて返す。old_best（置換表の最善手）があれば先頭にする。
 /// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）
+// 置換表の最善手 old_best を先頭に移す（ほかの手の順序は変えない）
+fn move_to_front(result: &mut [(Hand, Board)], old_best: Option<Hand>) {
+    if let Some(h) = old_best
+        && let Some(i) = result.iter().position(|&(hand, _)| hand == h)
+    {
+        result[..=i].rotate_right(1);
+    }
+}
+
 pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
     old_best: Option<Hand>,
 ) -> (ArrayVec<(Hand, Board), MAX_NEXT_COUNT>, Option<i16>) {
+    // 並べ替えは局面だけで決まる。前のパスなどで並べ替えた局面なら、評価値探索をやり直さない
+    if let Some((mut result, estimate)) = solve_obj.ordering_cache.get(board) {
+        move_to_front(&mut result, old_best);
+        return (result, Some(estimate));
+    }
     // 子局面とその着手可能位置
     let mut children = ArrayVec::<(Board, u64), MAX_NEXT_COUNT>::new();
     let mut hands = ArrayVec::<Hand, MAX_NEXT_COUNT>::new();
@@ -719,11 +738,6 @@ pub fn move_ordering_impl<Eval: Evaluator>(
         .iter()
         .map(|&i| (hands[i as usize], children[i as usize].0))
         .collect();
-    if let Some(h) = old_best
-        && let Some(i) = result.iter().position(|&(hand, _)| hand == h)
-    {
-        result[..=i].rotate_right(1);
-    }
     if !keys.is_empty() && solve_obj.params.reduce {
         // 最善の手より評価値が大きく劣る手を探索しない
         let threshold = (keys[0] >> 8) + 16 * score_scale as i32;
@@ -734,6 +748,10 @@ pub fn move_ordering_impl<Eval: Evaluator>(
         result.truncate(count);
     }
     let estimate = scores[..children.len()].iter().min().map(|&score| -score);
+    if let Some(estimate) = estimate {
+        solve_obj.ordering_cache.put(board, &result, estimate);
+    }
+    move_to_front(&mut result, old_best);
     (result, estimate)
 }
 
@@ -1072,4 +1090,81 @@ pub fn verify_move_with_wld<Eval: Evaluator>(
     }
     solve_obj.deadline = None;
     (best_hand, solved)
+}
+
+// 並べ替えの置換表に入れる手の数の上限（これより手が多い局面は入れない）
+const ORDERING_CACHE_MOVES: usize = 26;
+// 並べ替えの置換表のエントリ数（1 エントリ 48 バイト）。4 倍にしても 4 分の 1 にしても時間は変わらない
+const ORDERING_CACHE_SIZE: usize = 1 << 16;
+
+#[derive(Clone, Copy)]
+struct OrderingEntry {
+    board: Board,
+    estimate: i16,
+    len: u8,
+    hands: [u8; ORDERING_CACHE_MOVES],
+}
+
+/// 並べ替えの結果（手の順序と局面の評価値）の置換表。並べ替えは局面だけで決まるので、
+/// 事前パスと完全読みで同じ局面に来たとき、評価値探索をやり直さずに済む。
+/// 的中するのは並べ替えの 1 割弱だが、ルートに近い（評価値探索が深くて高い）局面が多い。
+/// スレッドで共有する。1 エントリずつ排他し、同じ場所に来た局面は常に上書きする
+pub struct OrderingCache {
+    entries: Box<[parking_lot::Mutex<OrderingEntry>]>,
+}
+
+impl OrderingCache {
+    pub fn new(size: usize) -> Self {
+        let empty = OrderingEntry {
+            board: Board {
+                player: !0,
+                opponent: !0,
+            },
+            estimate: 0,
+            len: 0,
+            hands: [0; ORDERING_CACHE_MOVES],
+        };
+        Self {
+            entries: (0..size).map(|_| parking_lot::Mutex::new(empty)).collect(),
+        }
+    }
+
+    fn index(&self, board: Board) -> usize {
+        let mut x = board.player.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ board.opponent;
+        x ^= x >> 32;
+        x = x.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^= x >> 32;
+        x as usize % self.entries.len()
+    }
+
+    fn get(&self, board: Board) -> Option<(ArrayVec<(Hand, Board), MAX_NEXT_COUNT>, i16)> {
+        let entry = *self.entries[self.index(board)].lock();
+        if entry.board != board {
+            return None;
+        }
+        let mut result = ArrayVec::new();
+        for &pos in &entry.hands[..entry.len as usize] {
+            result.push((Hand::Play(pos as usize), board.play(pos as usize)?));
+        }
+        Some((result, entry.estimate))
+    }
+
+    fn put(&self, board: Board, result: &[(Hand, Board)], estimate: i16) {
+        if result.len() > ORDERING_CACHE_MOVES {
+            return;
+        }
+        let mut hands = [0; ORDERING_CACHE_MOVES];
+        for (slot, &(hand, _)) in hands.iter_mut().zip(result) {
+            let Hand::Play(pos) = hand else {
+                return;
+            };
+            *slot = pos as u8;
+        }
+        *self.entries[self.index(board)].lock() = OrderingEntry {
+            board,
+            estimate,
+            len: result.len() as u8,
+            hands,
+        };
+    }
 }
