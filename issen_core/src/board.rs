@@ -33,6 +33,46 @@ pub struct PlayIterator {
 
 pub const BOARD_SIZE: usize = 64;
 
+// flip_simd が使う、マスごとの 8 方向の線分（そのマスを含まず、盤の端まで）。
+// 要素は (下位へ伸びる 4 本, 上位へ伸びる 4 本) で、レーンは縦・横・斜め（7）・斜め（9）の順。
+// 線分が盤の端で止まっているので、相手の石から端の列を除く必要が無い
+#[repr(align(64))]
+struct FlipRays([([u64; 4], [u64; 4]); BOARD_SIZE]);
+
+const fn flip_rays() -> FlipRays {
+    const STEPS: [(i32, i32); 4] = [(1, 0), (0, 1), (1, -1), (1, 1)];
+    let mut table = [([0u64; 4], [0u64; 4]); BOARD_SIZE];
+    let mut pos = 0;
+    while pos < BOARD_SIZE {
+        let mut lane = 0;
+        while lane < 4 {
+            let (dr, dc) = STEPS[lane];
+            let mut sign = -1;
+            while sign <= 1 {
+                let mut row = (pos / 8) as i32 + sign * dr;
+                let mut col = (pos % 8) as i32 + sign * dc;
+                let mut ray = 0u64;
+                while row >= 0 && row < 8 && col >= 0 && col < 8 {
+                    ray |= 1u64 << (row * 8 + col);
+                    row += sign * dr;
+                    col += sign * dc;
+                }
+                if sign < 0 {
+                    table[pos].0[lane] = ray;
+                } else {
+                    table[pos].1[lane] = ray;
+                }
+                sign += 2;
+            }
+            lane += 1;
+        }
+        pos += 1;
+    }
+    FlipRays(table)
+}
+
+static FLIP_RAYS: FlipRays = flip_rays();
+
 #[cfg(all(target_feature = "avx512cd", target_feature = "avx512vl"))]
 fn smart_upper_bit(x: u64x4) -> u64x4 {
     let y = x.leading_zeros();
@@ -105,34 +145,19 @@ impl Board {
         }
     }
 
+    #[inline(always)]
     fn flip_simd(&self, pos: usize) -> u64 {
         let p = Simd::splat(self.player);
-        let o = Simd::splat(self.opponent);
-        let omask = Simd::from_array([
-            0xFFFFFFFFFFFFFFFFu64,
-            0x7E7E7E7E7E7E7E7Eu64,
-            0x7E7E7E7E7E7E7E7Eu64,
-            0x7E7E7E7E7E7E7E7Eu64,
-        ]);
-        let om = o & omask;
-        let mask1 = Simd::from_array([
-            0x0080808080808080u64,
-            0x7f00000000000000u64,
-            0x0102040810204000u64,
-            0x0040201008040201u64,
-        ]);
-        let mut mask = mask1 >> ((63 - pos) as u64);
-        let mut outflank = smart_upper_bit(!om & mask) & p;
-        let mut flipped = ((Simd::splat(0) - outflank) << 1) & mask;
-        let mask2 = Simd::from_array([
-            0x0101010101010100u64,
-            0x00000000000000feu64,
-            0x0002040810204080u64,
-            0x8040201008040200u64,
-        ]);
-        mask = mask2 << (pos as u64);
-        outflank = !((!om & mask) - Simd::splat(1)) & mask & p;
-        flipped |= !(iszero(outflank) - outflank) & mask;
+        let no = Simd::splat(!self.opponent);
+        let masks = &FLIP_RAYS.0[pos & 63];
+        // 下位（pos より小さいビット）へ伸びる線分: pos から見て最初の相手の石でないマスが自分の石なら、あいだを返す
+        let lower = u64x4::from_array(masks.0);
+        let outflank = smart_upper_bit(no & lower) & p;
+        let mut flipped = ((Simd::splat(0) - outflank) << 1) & lower;
+        // 上位へ伸びる線分
+        let upper = u64x4::from_array(masks.1);
+        let outflank = !((no & upper) - Simd::splat(1)) & upper & p;
+        flipped |= !(iszero(outflank) - outflank) & upper;
         flipped.reduce_or()
     }
 
