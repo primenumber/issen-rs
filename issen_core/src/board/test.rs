@@ -354,3 +354,52 @@ fn bench_mobility(b: &mut Bencher) {
             .sum::<Wrapping<u64>>()
     });
 }
+
+// stable_partial が安定石とした石は、そのあとどう打っても返らないこと。
+// ランダムな対局の途中の局面で安定石を求め、そこから終局までランダムに打って確かめる
+#[test]
+fn test_stable_partial_sound() {
+    let mut rng = SmallRng::seed_from_u64(0xdead_beef);
+    let mut total_stable = 0;
+    let mut spread_stable = 0;
+    for _ in 0..20000 {
+        let mut board = Board::initial_state();
+        // (手番側の安定石, 相手の安定石)。手番が替わるたびに入れ替える
+        let mut stable: Option<(u64, u64)> = None;
+        let start = rng.random_range(20..58);
+        let mut passed = false;
+        loop {
+            if let Some((me, op)) = stable {
+                assert_eq!(board.player & me, me, "{:?}", board);
+                assert_eq!(board.opponent & op, op, "{:?}", board);
+            } else if popcnt(board.player | board.opponent) >= start {
+                let (me, op) = board.stable_partial();
+                assert_eq!(me & !board.player, 0);
+                assert_eq!(op & !board.opponent, 0);
+                // 片方だけ求めても同じ
+                assert_eq!(board.stable_partial_select(true, false), (me, 0));
+                assert_eq!(board.stable_partial_select(false, true), (0, op));
+                total_stable += popcnt(me | op) as usize;
+                // 辺でない安定石（列が埋まっているか、安定石に隣接しているもの）
+                spread_stable += popcnt((me | op) & 0x007E_7E7E_7E7E_7E00) as usize;
+                stable = Some((me, op));
+            }
+            let mobility = board.mobility();
+            if mobility.is_empty() {
+                if passed {
+                    break;
+                }
+                passed = true;
+                board = board.pass_unchecked();
+            } else {
+                passed = false;
+                let pos = mobility[rng.random_range(0..mobility.len())];
+                board = board.play(pos).unwrap();
+            }
+            stable = stable.map(|(me, op)| (op, me));
+        }
+    }
+    // 安定石がそれなりに見つかっていること（何も返さない実装でも上の検査は通ってしまうため）
+    assert!(total_stable > 50000, "{}", total_stable);
+    assert!(spread_stable > 5000, "{}", spread_stable);
+}
