@@ -418,7 +418,7 @@ impl Board {
     }
 
     /// stable_partial と同じ。want_me・want_op が false の側は計算せずに 0 を返す
-    #[inline]
+    #[inline(always)]
     pub fn stable_partial_select(&self, want_me: bool, want_op: bool) -> (u64, u64) {
         const MASK_TOP: u64 = 0x0000_0000_0000_00FF;
         const MASK_BOTTOM: u64 = 0xFF00_0000_0000_0000;

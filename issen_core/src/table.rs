@@ -209,10 +209,12 @@ impl<T: CacheElement, const N: usize> CacheArray<T, N> {
         ((hash as u128 * self.cycle as u128) >> 64) as usize
     }
 
+    #[inline(always)]
     pub fn get(&self, board: Board, hash: u64) -> Option<T> {
         self.clusters[self.index(hash)].get(board)
     }
 
+    #[inline(always)]
     pub fn update(&mut self, new_elem: &T, hash: u64) {
         let index = self.index(hash);
         self.clusters[index].update(new_elem);
