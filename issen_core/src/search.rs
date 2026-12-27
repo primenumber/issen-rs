@@ -103,6 +103,16 @@ pub struct SearchParams {
     /// 事前パスは木が細く、直列につながった部分が時間を決めるので、逐次に解く単位を小さくして待ちを減らす。
     /// 逐次探索に入ると打ち切り（マージン）が効かなくなるので、値を変えると事前パスの結果も少し変わる
     pub selective_parallel_empties_limit: i8,
+    /// 最初のこの回数の事前パス（ただし最後のパスは除く）では、空きマスが `eval_ordering_limit` 未満の局面を
+    /// 完全読みせずに、評価値をその局面の値にする（中盤探索と同じ）。
+    /// ふつうの事前パスは、打ち切られなかった末端（1 つ数千ノード）を順に完全読みするので、最初のパスでは
+    /// 直列につながった部分が長く、スレッドが余る。評価値にすると最初のパスは数分の 1 の時間で終わり、
+    /// 次のパスへのヒントとしては足りる（2 回目もそうすると、3 回目のパスが膨らむ）
+    pub selective_eval_passes: usize,
+    /// 末端を評価値にする事前パスを手伝うスレッド数の上限（ルートのスレッドを含む）。0 なら制限しない。
+    /// このパスは並べ替えの評価値探索が直列につながっていて、仕事は数スレッド分しか無い。
+    /// 全スレッドで手伝うと、起こす手間と SMT の相方の分だけ遅くなる（32 スレッドで、8 にすると 4 割短い）
+    pub selective_eval_pass_threads: usize,
     /// 事前パスを行ったとき、完全読みのルートの窓を事前パスの値の周りに絞る（`aspiration_window`）。
     /// 外れたら、残りの側を探索し直す。事前パスが悪い手を最善手と同点に見積もって先頭に残しても、
     /// その手の正確な値を求めずに済む（FFO #57 はどちらの手が残るかが実行ごとに変わり、完全読みが約 1G か約 11G ノードになっていた）
@@ -136,6 +146,8 @@ impl Default for SearchParams {
             selective_margins: vec![4, 8, 16],
             selective_min_empties: 24,
             selective_parallel_empties_limit: 14,
+            selective_eval_passes: 1,
+            selective_eval_pass_threads: 8,
             aspiration: true,
             pin_threads: true,
         }
@@ -171,6 +183,9 @@ pub struct SolveObj<Eval: Evaluator> {
     pub(crate) abort_probe: Option<(usize, fn(usize) -> bool)>,
     // 事前パスごとに変える番号。hint_cache の上下界は、同じ番号のパスが書いたものだけを使う
     pub hint_generation: u32,
+    // 事前パスで、空きマスが eval_ordering_limit 未満の局面の値を評価値で代える（SearchParams::selective_eval_passes）。
+    // このときの値は正確でないので、res_cache にもスレッドごとの置換表にも書かない
+    pub(crate) eval_leaf: bool,
     // 並べ替えの結果の置換表
     pub ordering_cache: Arc<OrderingCache>,
     // move ordering 用の評価値探索器。スレッドごとに1つ持ち、使い回す。
@@ -220,6 +235,7 @@ impl<Eval: Evaluator> Clone for SolveObj<Eval> {
             stopped: false,
             abort_probe: None,
             hint_generation: self.hint_generation,
+            eval_leaf: self.eval_leaf,
             ordering_cache: self.ordering_cache.clone(),
             ordering_searcher: self.ordering_searcher.clone(),
             deadline: self.deadline,
@@ -248,6 +264,7 @@ fn sync_worker<Eval: Evaluator>(worker: &mut SolveObj<Eval>, master: &SolveObj<E
     worker.cache_generation = master.cache_generation;
     worker.selective = master.selective;
     worker.hint_generation = master.hint_generation;
+    worker.eval_leaf = master.eval_leaf;
     worker.deadline = master.deadline;
 }
 
@@ -276,6 +293,7 @@ impl<Eval: Evaluator> SolveObj<Eval> {
             stopped: false,
             abort_probe: None,
             hint_generation: 0,
+            eval_leaf: false,
             ordering_cache: Arc::new(OrderingCache::new(ORDERING_CACHE_SIZE)),
             ordering_searcher,
             deadline: None,
@@ -621,8 +639,6 @@ fn calc_max_depth(rem: i8) -> i8 {
 /// move_ordering_impl が返す手の最大数
 pub const MAX_NEXT_COUNT: usize = 32;
 
-/// 手を、よさそうな順に並べて返す。old_best（置換表の最善手）があれば先頭にする。
-/// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）
 // 置換表の最善手 old_best を先頭に移す（ほかの手の順序は変えない）
 fn move_to_front(result: &mut [(Hand, Board)], old_best: Option<Hand>) {
     if let Some(h) = old_best
@@ -632,6 +648,8 @@ fn move_to_front(result: &mut [(Hand, Board)], old_best: Option<Hand>) {
     }
 }
 
+/// 手を、よさそうな順に並べて返す。old_best（置換表の最善手）があれば先頭にする。
+/// 2つ目の戻り値は、並べ替えに使った評価値探索による局面の値（手番側から見た評価値。打てる手が無ければ None）
 pub fn move_ordering_impl<Eval: Evaluator>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
@@ -843,8 +861,11 @@ fn selective_pre_passes<Eval: Evaluator>(
     if popcnt(board.empty()) < searcher.solve_obj().params.selective_min_empties {
         return (stat, value);
     }
-    for margin in searcher.solve_obj().params.selective_margins.clone() {
+    let margins = searcher.solve_obj().params.selective_margins.clone();
+    for (index, &margin) in margins.iter().enumerate() {
         let solve_obj = searcher.solve_obj();
+        // 最後のパスは、完全読みの最初の手を決めるので、末端まで読む
+        solve_obj.eval_leaf = index < solve_obj.params.selective_eval_passes && index + 1 < margins.len();
         solve_obj.selective = Some(margin as i32 * solve_obj.evaluator.score_scale() as i32);
         solve_obj.hint_generation = HINT_GENERATION
             .fetch_add(1, Ordering::Relaxed)
@@ -869,6 +890,7 @@ fn selective_pre_passes<Eval: Evaluator>(
         }
         value = Some(res);
     }
+    searcher.solve_obj().eval_leaf = false;
     searcher.solve_obj().selective = None;
     (stat, value)
 }

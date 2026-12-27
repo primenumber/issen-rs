@@ -532,6 +532,15 @@ fn solve_inner_impl<Eval: Evaluator>(
     } else if rem < solve_obj.params.ffs_ordering_limit {
         static_order(solve_obj, board, (alpha, beta), passed, mobility, stat)
     } else {
+        if solve_obj.eval_leaf && rem < solve_obj.params.eval_ordering_limit {
+            // 末端を評価値にする事前パス。この値は置換表に書かない（呼び出し側は hint_cache にしか書かない）
+            stat.node_count += 1;
+            let scale = solve_obj.evaluator.score_scale() as i32;
+            let value = solve_obj.evaluator.eval(board) as i32;
+            return (value + scale / 2)
+                .div_euclid(scale)
+                .clamp(-(BOARD_SIZE as i32), BOARD_SIZE as i32) as i8;
+        }
         if rem >= solve_obj.params.stability_cut_limit {
             match stability_cut(board, (alpha, beta)) {
                 CutType::NoCut => (),
