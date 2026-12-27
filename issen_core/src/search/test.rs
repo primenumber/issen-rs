@@ -172,6 +172,7 @@ fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm, ma
     let mut solve_obj = setup_for_test();
     solve_obj.params.parallel_algorithm = algorithm;
     solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.selective_parallel_empties_limit = 5;
     solve_obj.params.res_cache_limit = 5;
     solve_obj.params.selective_margins = margins.to_vec();
     solve_obj.params.aspiration = aspiration;
@@ -243,6 +244,7 @@ fn check_aspiration(num_threads: usize, algorithm: ParallelAlgorithm) {
     let mut solve_obj = setup_for_test();
     solve_obj.params.parallel_algorithm = algorithm;
     solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.selective_parallel_empties_limit = 5;
     solve_obj.params.res_cache_limit = 5;
     let full = (-(BOARD_SIZE as i8), BOARD_SIZE as i8);
     for &(board, desired) in load_stress_test_set().iter() {
@@ -290,6 +292,7 @@ fn test_aspiration_parallel_abdada() {
 fn check_solve_batch(num_threads: usize, margins: &[i8]) {
     let mut solve_obj = setup_for_test();
     solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.selective_parallel_empties_limit = 5;
     solve_obj.params.res_cache_limit = 5;
     solve_obj.params.selective_margins = margins.to_vec();
     solve_obj.params.selective_min_empties = 0;
@@ -351,6 +354,7 @@ fn test_solve_batch_without_pre_pass() {
 fn test_solve_batch_few_boards() {
     let mut solve_obj = setup_for_test();
     solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.selective_parallel_empties_limit = 5;
     solve_obj.params.res_cache_limit = 5;
     solve_obj.params.selective_margins = vec![2, 6];
     solve_obj.params.selective_min_empties = 0;

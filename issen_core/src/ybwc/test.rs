@@ -22,6 +22,7 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 fn check_ybwc(num_threads: usize, window: Option<i8>) {
     let mut solve_obj = setup_for_test();
     solve_obj.params.parallel_empties_limit = 5;
+    solve_obj.params.selective_parallel_empties_limit = 5;
     solve_obj.params.res_cache_limit = 5;
     let dataset = load_stress_test_set();
     for &(board, desired) in dataset.iter() {
