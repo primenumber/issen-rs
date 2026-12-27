@@ -614,7 +614,7 @@ const STABILITY_THRESHOLD: [i8; 65] = {
     t
 };
 
-#[inline]
+#[inline(always)]
 pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
     let threshold = STABILITY_THRESHOLD[popcnt(board.empty()) as usize];
     let want_op = alpha >= threshold;
