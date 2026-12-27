@@ -113,7 +113,7 @@ impl LastCache {
     }
 
     #[inline(always)]
-    fn solve_last_impl(&self, board: Board, pos: usize) -> (i8, usize) {
+    fn solve_last_impl(&self, board: Board, pos: usize, alpha: i8) -> (i8, usize) {
         unsafe {
             let row = pos >> 3;
             let col = pos & 0b111;
@@ -137,6 +137,11 @@ impl LastCache {
             if diff_first > 0 {
                 (pcnt - ocnt + 2 * diff_first + 1, 1)
             } else {
+                // 手番側が返せないなら、スコアは pcnt - ocnt + 1 以下（相手が返せばさらに下がる）。
+                // それが alpha 以下なら、相手の返し方を調べずに上界として返す
+                if pcnt - ocnt + 1 <= alpha {
+                    return (pcnt - ocnt + 1, 1);
+                }
                 let diag1_bits_second = Self::get_diag1_bits(board.opponent, diag1_mask, row, col);
                 let &diag1_score_second = self
                     .table
@@ -159,12 +164,13 @@ impl LastCache {
 
     #[inline(always)]
     pub fn solve_last(&self, board: Board) -> (i8, usize) {
-        self.solve_last_impl(board, board.empty().trailing_zeros() as usize)
+        self.solve_last_impl(board, board.empty().trailing_zeros() as usize, i8::MIN)
     }
 
-    // pos は最後の空きマス（呼び出し側が知っているときに使う。盤面から求め直さない）
+    // null window (alpha, alpha + 1) の探索用。pos は最後の空きマス（呼び出し側が知っているので、盤面から求め直さない）。
+    // alpha 以下と分かった時点で、正確な値でなく上界を返すことがある
     #[inline(always)]
-    pub fn solve_last_at(&self, board: Board, pos: usize) -> (i8, usize) {
-        self.solve_last_impl(board, pos)
+    pub fn solve_last_nws(&self, board: Board, pos: usize, alpha: i8) -> (i8, usize) {
+        self.solve_last_impl(board, pos, alpha)
     }
 }
