@@ -60,7 +60,7 @@ eval_mobility_ordering_limit = 13
 res_cache_limit = 13
 # 空きマスがこれ以上の局面は、スレッドごとの置換表を使う
 local_res_cache_limit = 10
-stability_cut_limit = 8
+stability_cut_limit = 7
 ffs_ordering_limit = 6
 static_ordering_limit = 5
 # 完全読みの前に行う選択的探索（事前パス）のマージン（石数）。書いた順に1回ずつ行う。[] なら行わない。
