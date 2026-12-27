@@ -228,7 +228,9 @@ fn static_order<Eval: Evaluator>(
             remain = remain & (remain - 1);
             let next = board.play_unchecked(pos);
             pass = false;
-            let child_res = if small_child {
+            let child_res = if small_child && child_rem == 4 {
+                solve_4(&solve_obj.last_cache, next, (-beta, -alpha), false, stat)
+            } else if small_child {
                 solve_small(
                     &solve_obj.last_cache,
                     next,
@@ -284,7 +286,30 @@ fn negascout_impl((alpha, beta): (i8, i8), is_first: bool, mut search: impl FnMu
     }
 }
 
+// 空きマス数ごとの専用版に振り分ける（閾値が定数になって、使わない経路が消える）
+#[inline(always)]
 fn fastest_first<Eval: Evaluator>(
+    solve_obj: &mut SolveObj<Eval>,
+    board: Board,
+    window: (i8, i8),
+    passed: bool,
+    mobility: Option<u64>,
+    stat: &mut SolveStat,
+) -> i8 {
+    let rem = popcnt(board.empty());
+    let child_rem = rem - 1;
+    let by_eval = rem >= solve_obj.params.eval_mobility_ordering_limit;
+    let static_child =
+        child_rem >= solve_obj.params.static_ordering_limit && child_rem < solve_obj.params.ffs_ordering_limit;
+    match (by_eval, static_child) {
+        (false, false) => fastest_first_impl::<Eval, false, false>(solve_obj, board, window, passed, mobility, stat),
+        (false, true) => fastest_first_impl::<Eval, false, true>(solve_obj, board, window, passed, mobility, stat),
+        (true, false) => fastest_first_impl::<Eval, true, false>(solve_obj, board, window, passed, mobility, stat),
+        (true, true) => fastest_first_impl::<Eval, true, true>(solve_obj, board, window, passed, mobility, stat),
+    }
+}
+
+fn fastest_first_impl<Eval: Evaluator, const BY_EVAL: bool, const STATIC_CHILD: bool>(
     solve_obj: &mut SolveObj<Eval>,
     board: Board,
     (mut alpha, beta): (i8, i8),
@@ -300,7 +325,7 @@ fn fastest_first<Eval: Evaluator>(
     // 添字が一意なので、同じ weighted_mobility の手は生成順のまま並ぶ（安定ソートと同じ順序になる）
     let mut order = ArrayVec::<u32, MAX_FFS_NEXT>::new();
     // 子局面が共有置換表を引くなら、並べ替えているあいだにクラスタを読み込み始めておく
-    let prefetch_children = popcnt(board.empty()) > solve_obj.params.res_cache_limit;
+    let prefetch_children = BY_EVAL && popcnt(board.empty()) > solve_obj.params.res_cache_limit;
     // 空きマスが奇数個の象限（4×4）のマスの集合。行、列の順に xor で畳むと、象限ごとの偶奇がビット 0・4・32・36 に残る
     let odd_quadrants = {
         let mut x = board.empty();
@@ -313,15 +338,10 @@ fn fastest_first<Eval: Evaluator>(
     let rem = popcnt(board.empty());
     // 子局面が静的な順序で探索する空きマス数なら、振り分け（solve_inner_impl）を通さずに呼ぶ
     let child_rem = rem - 1;
-    let static_child =
-        child_rem >= solve_obj.params.static_ordering_limit && child_rem < solve_obj.params.ffs_ordering_limit;
+    let static_child = STATIC_CHILD;
     // 着手可能数だけで並べる局面では、相手の weighted mobility がこの値以下の子局面が見つかったら、
     // 残りの子局面を作る前にそれを探索する。カットすれば、残りの flip と着手可能位置の計算が要らない
-    let early_limit: i8 = if rem < solve_obj.params.eval_mobility_ordering_limit {
-        FFS_EARLY_MOBILITY
-    } else {
-        -1
-    };
+    let early_limit: i8 = if !BY_EVAL { FFS_EARLY_MOBILITY } else { -1 };
     let mut remain = mobility;
     let mut early = false;
     while remain != 0 {
@@ -385,7 +405,7 @@ fn fastest_first<Eval: Evaluator>(
     }
     // 子局面が共有置換表に載る空きマス数なら、並べる前に子局面の置換表を引き、上界だけでカットできる手が
     // あればそこで返す（ETC）。クラスタは上でプリフェッチしてある
-    if child_rem >= solve_obj.params.res_cache_limit {
+    if BY_EVAL && child_rem >= solve_obj.params.res_cache_limit {
         for &(next, _) in nexts.iter() {
             if let Some(cache) = solve_obj.res_cache.get(next)
                 && -cache.upper >= beta
@@ -401,7 +421,7 @@ fn fastest_first<Eval: Evaluator>(
     // （着手可能数だけで並べる）。上に離れていれば最初の手でたいていカットでき、
     // 下に離れていれば全部の手を探索するので、評価のコストに見合わない
     let far = solve_obj.params.ordering_far as i32;
-    let by_eval = rem >= solve_obj.params.eval_mobility_ordering_limit && {
+    let by_eval = BY_EVAL && {
         let node_eval = std::mem::replace(&mut solve_obj.node_eval, i16::MIN);
         node_eval == i16::MIN || {
             let scale = solve_obj.ordering_evaluator.score_scale() as i32;
