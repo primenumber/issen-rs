@@ -2,21 +2,23 @@
 mod book;
 mod compression;
 mod midgame_match;
-mod spsa;
 mod play;
 mod record;
 mod remote;
+mod selfplay;
 mod serializer;
 mod sparse_mat;
+mod spsa;
 mod train;
 
 use crate::book::*;
 use crate::compression::*;
 use crate::midgame_match::*;
-use crate::spsa::*;
 use crate::play::*;
 use crate::remote::*;
+use crate::selfplay::*;
 use crate::serializer::*;
+use crate::spsa::*;
 use crate::train::*;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use issen_core::board::*;
@@ -610,6 +612,27 @@ fn main() {
                 .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
                 .arg(Arg::new("table").long("table").default_value("table-220710")),
         )
+        .subcommand(
+            Command::new("gen-selfplay")
+                .about("Generate game records for training by self-play with the current engine")
+                .arg(Arg::new("output").short('o').required(true).help("Record file (games are appended)"))
+                .arg(Arg::new("games").short('n').default_value("1000").value_parser(value_parser!(usize)))
+                .arg(Arg::new("start").long("start").default_value("0").value_parser(value_parser!(usize))
+                    .help("Index of the first game (the random opening of a game is decided by the seed and its index)"))
+                .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
+                .arg(Arg::new("time").short('t').default_value("100").value_parser(value_parser!(u128))
+                    .help("Time per move of the midgame search in milliseconds"))
+                .arg(Arg::new("random").short('r').default_value("10").value_parser(value_parser!(usize))
+                    .help("Random plies from the initial position"))
+                .arg(Arg::new("endgame").short('e').default_value("20").value_parser(value_parser!(i8))
+                    .help("Empties at which the moves are chosen by the exact solve"))
+                .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize))
+                    .help("Number of games played in parallel (default: logical CPUs)"))
+                .arg(Arg::new("params").long("params").default_value("default").help("MidgameParams"))
+                .arg(Arg::new("table").long("table").default_value("table-220710").help("Evaluator of the midgame search"))
+                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")
+                    .help("Evaluator for move ordering of the exact solve")),
+        )
         .subcommand(Command::new("codingame").about("Codingame player"))
         .subcommand(Command::new("worker").about("worker mode"))
         .subcommand(Command::new("query").about("query mode"))
@@ -671,6 +694,9 @@ fn main() {
         }
         Some(("midgame-match", matches)) => {
             midgame_match(matches);
+        }
+        Some(("gen-selfplay", matches)) => {
+            gen_selfplay(matches);
         }
         Some(("midgame-spsa", matches)) => {
             midgame_spsa(matches);

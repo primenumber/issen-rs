@@ -193,7 +193,12 @@ fn check_selective_pre_pass(num_threads: usize, algorithm: ParallelAlgorithm, ma
         // 返した手が本当に最善であること（スコアが合っていても、手が違うことがありうる）
         if let Some(Hand::Play(pos)) = best {
             let next = board.play(pos).unwrap();
-            let (next_res, _) = crate::endgame::solve_inner(&mut solve_obj, next, (-(BOARD_SIZE as i8), BOARD_SIZE as i8), false);
+            let (next_res, _) = crate::endgame::solve_inner(
+                &mut solve_obj,
+                next,
+                (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
+                false,
+            );
             assert_eq!(-next_res, desired, "best move {} of {:?}", pos, board);
         }
         if solve_obj.hint_cache.get(board).is_some() {
@@ -246,12 +251,24 @@ fn check_aspiration(num_threads: usize, algorithm: ParallelAlgorithm) {
             solve_obj.cache_generation += 1;
             // 前の見積もりでの結果を使わないよう、置換表を空にする
             solve_obj.res_cache = Arc::new(ResCacheTable::new(16, 256));
-            let (res, best, _) = solve_aspiration(&mut solve_obj, board, full, false, 0, Some(num_threads), estimate);
+            let (res, best, _) = solve_aspiration(
+                &mut solve_obj,
+                board,
+                full,
+                false,
+                0,
+                Some(num_threads),
+                estimate,
+            );
             assert_eq!(res, desired, "estimate {} of {:?}", estimate, board);
             if let Some(Hand::Play(pos)) = best {
                 let next = board.play(pos).unwrap();
                 let (next_res, _) = crate::endgame::solve_inner(&mut solve_obj, next, full, false);
-                assert_eq!(-next_res, desired, "best move {} (estimate {}) of {:?}", pos, estimate, board);
+                assert_eq!(
+                    -next_res, desired,
+                    "best move {} (estimate {}) of {:?}",
+                    pos, estimate, board
+                );
             }
         }
     }
@@ -279,7 +296,14 @@ fn test_hint_cache_generation() {
     let board = load_stress_test_set()[0].0;
     solve_obj.selective = Some(0);
     solve_obj.hint_generation = 1;
-    update_upper(&solve_obj, board, 10, Some(Hand::Play(3)), (0, 1), (-64, 64));
+    update_upper(
+        &solve_obj,
+        board,
+        10,
+        Some(Hand::Play(3)),
+        (0, 1),
+        (-64, 64),
+    );
     // 同じパスからは下界が見える
     let (mut alpha, mut beta) = (4, 5);
     assert_eq!(

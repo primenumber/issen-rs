@@ -680,12 +680,11 @@ fn ybwc_intro<Eval: Evaluator>(
         CacheLookupResult::Cut(v) => return Some((v, None)),
         CacheLookupResult::NoCut(l, u, b) => (l, u, b),
     };
-    let pv_estimate =
-        if node_type == NodeType::Pv && ctx.solve_obj.params.ybwc_pv_split {
-            hint_value(&ctx.solve_obj, board)
-        } else {
-            None
-        };
+    let pv_estimate = if node_type == NodeType::Pv && ctx.solve_obj.params.ybwc_pv_split {
+        hint_value(&ctx.solve_obj, board)
+    } else {
+        None
+    };
     let (res, best) = ybwc_body(
         ctx,
         parent,

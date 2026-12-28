@@ -777,12 +777,20 @@ fn solve_aspiration<Eval: Evaluator>(
         return (res, best, stat);
     }
     // res は、下に外れたら値の上界、上に外れたら下界。res そのものが値のこともあるので、窓に含める
-    let window = if res <= low { (alpha, res + 1) } else { (res - 1, beta) };
+    let window = if res <= low {
+        (alpha, res + 1)
+    } else {
+        (res - 1, beta)
+    };
     let (res2, best2, stat2) = solve_exact(solve_obj, board, window, passed, depth, num_threads);
     stat.merge(stat2);
     // 上に外れて値が変わらなければ、1回目の手がその値以上だと証明できている。
     // 2回目は、置換表の下界で窓が狭まって、どの手も alpha を超えないまま終わることがある
-    let best = if res >= high && res2 == res { best.or(best2) } else { best2 };
+    let best = if res >= high && res2 == res {
+        best.or(best2)
+    } else {
+        best2
+    };
     (res2, best, stat)
 }
 
@@ -796,9 +804,15 @@ fn solve_parallel<Eval: Evaluator>(
 ) -> (i8, Option<Hand>, SolveStat) {
     let (pre_stat, estimate) = selective_pre_passes(solve_obj, board, (alpha, beta), passed, depth, num_threads);
     let (res, best, mut stat) = match estimate {
-        Some(estimate) if solve_obj.params.aspiration => {
-            solve_aspiration(solve_obj, board, (alpha, beta), passed, depth, num_threads, estimate)
-        }
+        Some(estimate) if solve_obj.params.aspiration => solve_aspiration(
+            solve_obj,
+            board,
+            (alpha, beta),
+            passed,
+            depth,
+            num_threads,
+            estimate,
+        ),
         _ => solve_exact(solve_obj, board, (alpha, beta), passed, depth, num_threads),
     };
     stat.merge(pre_stat);
