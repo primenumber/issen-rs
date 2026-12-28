@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod test;
-use crate::pattern_eval::*;
+use crate::any_eval::*;
 use crate::search::*;
 use crate::table::*;
 use anyhow::{ensure, Context, Result};
@@ -23,7 +23,8 @@ pub struct TableSize {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SolverConfig {
-    /// 評価テーブルのディレクトリ（作業ディレクトリからの相対パス）
+    /// 評価関数のディレクトリ（作業ディレクトリからの相対パス）。
+    /// パターン評価のテーブルか、PatternMLP（tools/pattern_mlp/export.py の出力。pattern_mlp.json がある）
     pub eval_table: PathBuf,
     /// move ordering の評価値探索で使う、パターンを減らした軽い評価テーブルのディレクトリ
     /// （パターンの定義は configs/ordering-eval/config.yaml）。指定しなければ eval_table を使う
@@ -104,13 +105,22 @@ impl SolverConfig {
     }
 }
 
+/// 中盤探索（対局、棋譜や定石の生成、計測）に使う既定の評価関数（PatternMLP）のディレクトリ。
+/// 完全読みだけのときの既定は `SolverConfig::eval_table`（手の並べ替えには、軽いパターン評価で足りる）
+pub const DEFAULT_MIDGAME_EVAL: &str = "pattern-mlp-dev-261224";
+
+/// 作業ディレクトリ直下の `DEFAULT_MIDGAME_EVAL` を読み込んで、中盤探索と完全読みの両方に使う `SolveObj` を作る
+pub fn setup_midgame() -> SolveObj<AnyEvaluator> {
+    setup_with_table(Path::new(DEFAULT_MIDGAME_EVAL))
+}
+
 /// 作業ディレクトリ直下の `table-220710` を読み込んで、デフォルトの設定で `SolveObj` を作る
-pub fn setup_default() -> SolveObj<PatternLinearEvaluator> {
+pub fn setup_default() -> SolveObj<AnyEvaluator> {
     setup_with_config(&SolverConfig::default())
 }
 
 /// 指定した評価テーブルのディレクトリを読み込んで、デフォルトの設定で `SolveObj` を作る
-pub fn setup_with_table(table_dir: &Path) -> SolveObj<PatternLinearEvaluator> {
+pub fn setup_with_table(table_dir: &Path) -> SolveObj<AnyEvaluator> {
     setup_with_config(&SolverConfig {
         eval_table: table_dir.to_path_buf(),
         ..SolverConfig::default()
@@ -118,7 +128,7 @@ pub fn setup_with_table(table_dir: &Path) -> SolveObj<PatternLinearEvaluator> {
 }
 
 /// 設定に従って `SolveObj` を作る（`threads` は探索を呼ぶ側で使う）
-pub fn setup_with_config(config: &SolverConfig) -> SolveObj<PatternLinearEvaluator> {
+pub fn setup_with_config(config: &SolverConfig) -> SolveObj<AnyEvaluator> {
     let res_cache = Arc::new(ResCacheTable::new(
         config.res_cache.buckets,
         config.res_cache.entries_per_bucket,
@@ -127,10 +137,10 @@ pub fn setup_with_config(config: &SolverConfig) -> SolveObj<PatternLinearEvaluat
         config.eval_cache.buckets,
         config.eval_cache.entries_per_bucket,
     ));
-    let evaluator = Arc::new(PatternLinearEvaluator::load(&config.eval_table).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(&config.eval_table).unwrap());
     let mut solve_obj = SolveObj::new(res_cache, eval_cache, evaluator, config.search.clone(), 0);
     if let Some(path) = &config.ordering_eval_table {
-        solve_obj.ordering_evaluator = Arc::new(PatternLinearEvaluator::load(path).unwrap());
+        solve_obj.ordering_evaluator = Arc::new(AnyEvaluator::load(path).unwrap());
     }
     solve_obj.hint_cache = Arc::new(ResCacheTable::new(
         config.hint_cache.buckets,

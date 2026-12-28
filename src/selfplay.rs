@@ -4,10 +4,10 @@
 // gen-dataset で局面ごとの学習データにする。
 use crate::midgame_match::{new_searcher, num_cpus};
 use clap::ArgMatches;
+use issen_core::any_eval::*;
 use issen_core::bits::*;
 use issen_core::board::*;
 use issen_core::eval::*;
-use issen_core::pattern_eval::*;
 use issen_core::search::*;
 use issen_core::table::*;
 use issen_core::think::*;
@@ -43,9 +43,9 @@ struct GameStat {
 
 // 1 局打って、棋譜の文字列（パスは書かない）と黒から見た最終石差を返す
 fn play_game(
-    evaluator: &Arc<PatternLinearEvaluator>,
-    searcher: &mut Searcher<PatternLinearEvaluator>,
-    solve_obj: &mut SolveObj<PatternLinearEvaluator>,
+    evaluator: &Arc<AnyEvaluator>,
+    searcher: &mut Searcher<AnyEvaluator>,
+    solve_obj: &mut SolveObj<AnyEvaluator>,
     sub_solver: &Arc<SubSolver>,
     s: &Settings,
     index: usize,
@@ -141,9 +141,9 @@ pub fn gen_selfplay(matches: &ArgMatches) {
         settings.random_plies,
         settings.endgame_empties
     );
-    let evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(table)).unwrap());
+    let evaluator = Arc::new(AnyEvaluator::load(Path::new(table)).unwrap());
     // 完全読みの手の並べ替えに使う評価関数
-    let solve_evaluator = Arc::new(PatternLinearEvaluator::load(Path::new(solve_table)).unwrap());
+    let solve_evaluator = Arc::new(AnyEvaluator::load(Path::new(solve_table)).unwrap());
     let sub_solver = Arc::new(SubSolver::new(&[]));
     // 追記する（同じファイルに続きを書けるように）
     let file = OpenOptions::new()

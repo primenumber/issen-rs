@@ -2,6 +2,7 @@
 mod book;
 mod compression;
 mod midgame_match;
+mod pattern_mlp_tools;
 mod play;
 mod record;
 mod remote;
@@ -14,6 +15,7 @@ mod train;
 use crate::book::*;
 use crate::compression::*;
 use crate::midgame_match::*;
+use crate::pattern_mlp_tools::*;
 use crate::play::*;
 use crate::remote::*;
 use crate::selfplay::*;
@@ -459,7 +461,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value("table-220710"),
+                        .default_value(DEFAULT_MIDGAME_EVAL),
                 ),
         )
         .subcommand(
@@ -564,7 +566,17 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value("table-220710"),
+                        .default_value(DEFAULT_MIDGAME_EVAL),
+                )
+                .arg(
+                    Arg::new("table-a")
+                        .long("table-a")
+                        .help("Evaluator of A (a pattern table or a PatternMLP directory; default: --table)"),
+                )
+                .arg(
+                    Arg::new("table-b")
+                        .long("table-b")
+                        .help("Evaluator of B (default: --table)"),
                 ),
         )
         .subcommand(
@@ -610,7 +622,84 @@ fn main() {
                         .help("Number of games played in parallel (default: logical CPUs)"),
                 )
                 .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
-                .arg(Arg::new("table").long("table").default_value("table-220710")),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL)),
+        )
+        .subcommand(
+            Command::new("pattern-mlp-dataset")
+                .about("Convert a text dataset to the binary format for tools/pattern_mlp/train.py")
+                .arg(arg_input_file.clone())
+                .arg(arg_output_file.clone()),
+        )
+        .subcommand(
+            Command::new("pattern-mlp-deviate")
+                .about("Make training positions that deviate from game records by random moves")
+                .arg(arg_input_file.clone())
+                .arg(arg_output_file.clone())
+                .arg(Arg::new("start").long("start").default_value("0").value_parser(value_parser!(usize))
+                    .help("Index of the first game of the record file"))
+                .arg(Arg::new("games").short('n').default_value("1000").value_parser(value_parser!(usize)))
+                .arg(Arg::new("per-game").short('k').default_value("12").value_parser(value_parser!(usize))
+                    .help("Positions per game"))
+                .arg(Arg::new("depth").short('d').default_value("10").value_parser(value_parser!(i32))
+                    .help("Search depth of the scores (the average of this depth and the next)"))
+                .arg(Arg::new("endgame").short('e').default_value("16").value_parser(value_parser!(i8))
+                    .help("Empties at which the score is solved exactly"))
+                .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
+                .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL))
+                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
+        )
+        .subcommand(
+            Command::new("pattern-mlp-relabel")
+                .about("Replace the game results of a dataset with search scores")
+                .arg(arg_input_file.clone())
+                .arg(arg_output_file.clone())
+                .arg(Arg::new("original").long("original").required(true)
+                    .help("Output of the same positions in the same order with the original scores"))
+                .arg(Arg::new("fraction").long("fraction").default_value("1.0").value_parser(value_parser!(f64))
+                    .help("Fraction of the positions to pick at random"))
+                .arg(Arg::new("limit").short('n').default_value("1000000000").value_parser(value_parser!(usize))
+                    .help("Maximum number of positions"))
+                .arg(Arg::new("min-empties").long("min-empties").default_value("17").value_parser(value_parser!(i8))
+                    .help("Positions with fewer empties keep the original scores"))
+                .arg(Arg::new("depth").short('d').default_value("10").value_parser(value_parser!(i32))
+                    .help("Search depth of the scores (the average of this depth and the next)"))
+                .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
+                .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL))
+                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
+        )
+        .subcommand(
+            Command::new("eval-rmse")
+                .about("Measure the error of an evaluator against the scores of a dataset")
+                .arg(arg_input_file.clone())
+                .arg(
+                    Arg::new("table")
+                        .long("table")
+                        .default_value(DEFAULT_MIDGAME_EVAL),
+                )
+                .arg(
+                    Arg::new("dump")
+                        .long("dump")
+                        .help("Write the evaluation values (i16 LE) to this file"),
+                ),
+        )
+        .subcommand(
+            Command::new("eval-bench")
+                .about("Measure the speed of evaluators on the positions of a dataset (single thread)")
+                .arg(arg_input_file.clone())
+                .arg(
+                    Arg::new("count")
+                        .short('n')
+                        .default_value("200000")
+                        .value_parser(value_parser!(usize)),
+                )
+                .arg(
+                    Arg::new("table")
+                        .long("table")
+                        .action(ArgAction::Append)
+                        .default_value(DEFAULT_MIDGAME_EVAL),
+                ),
         )
         .subcommand(
             Command::new("gen-selfplay")
@@ -629,7 +718,7 @@ fn main() {
                 .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize))
                     .help("Number of games played in parallel (default: logical CPUs)"))
                 .arg(Arg::new("params").long("params").default_value("default").help("MidgameParams"))
-                .arg(Arg::new("table").long("table").default_value("table-220710").help("Evaluator of the midgame search"))
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL).help("Evaluator of the midgame search"))
                 .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")
                     .help("Evaluator for move ordering of the exact solve")),
         )
@@ -700,6 +789,21 @@ fn main() {
         }
         Some(("midgame-spsa", matches)) => {
             midgame_spsa(matches);
+        }
+        Some(("pattern-mlp-dataset", matches)) => {
+            pattern_mlp_dataset(matches);
+        }
+        Some(("pattern-mlp-deviate", matches)) => {
+            pattern_mlp_deviate(matches);
+        }
+        Some(("pattern-mlp-relabel", matches)) => {
+            pattern_mlp_relabel(matches);
+        }
+        Some(("eval-rmse", matches)) => {
+            eval_rmse(matches);
+        }
+        Some(("eval-bench", matches)) => {
+            eval_bench(matches);
         }
         Some(("codingame", matches)) => {
             codingame(matches).unwrap();
