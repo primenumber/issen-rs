@@ -515,7 +515,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value(DEFAULT_MIDGAME_EVAL),
+                        .default_value(DEFAULT_EVAL),
                 ),
         )
         .subcommand(
@@ -620,7 +620,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value(DEFAULT_MIDGAME_EVAL),
+                        .default_value(DEFAULT_EVAL),
                 )
                 .arg(
                     Arg::new("table-a")
@@ -676,7 +676,7 @@ fn main() {
                         .help("Number of games played in parallel (default: logical CPUs)"),
                 )
                 .arg(Arg::new("log").long("log").default_value("spsa.log").help("Log of theta (TSV)"))
-                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL)),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_EVAL)),
         )
         .subcommand(
             Command::new("pattern-mlp-dataset")
@@ -700,8 +700,8 @@ fn main() {
                     .help("Empties at which the score is solved exactly"))
                 .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
                 .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
-                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL))
-                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_EVAL))
+                .arg(Arg::new("solve-table").long("solve-table").default_value(DEFAULT_EVAL)),
         )
         .subcommand(
             Command::new("pattern-mlp-relabel")
@@ -720,8 +720,8 @@ fn main() {
                     .help("Search depth of the scores (the average of this depth and the next)"))
                 .arg(Arg::new("seed").short('s').default_value("1").value_parser(value_parser!(u64)))
                 .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize)))
-                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL))
-                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_EVAL))
+                .arg(Arg::new("solve-table").long("solve-table").default_value(DEFAULT_EVAL)),
         )
         .subcommand(
             Command::new("eval-rmse")
@@ -730,7 +730,7 @@ fn main() {
                 .arg(
                     Arg::new("table")
                         .long("table")
-                        .default_value(DEFAULT_MIDGAME_EVAL),
+                        .default_value(DEFAULT_EVAL),
                 )
                 .arg(
                     Arg::new("dump")
@@ -752,7 +752,7 @@ fn main() {
                     Arg::new("table")
                         .long("table")
                         .action(ArgAction::Append)
-                        .default_value(DEFAULT_MIDGAME_EVAL),
+                        .default_value(DEFAULT_EVAL),
                 ),
         )
         .subcommand(
@@ -772,8 +772,8 @@ fn main() {
                 .arg(Arg::new("threads").short('j').value_parser(value_parser!(usize))
                     .help("Number of games played in parallel (default: logical CPUs)"))
                 .arg(Arg::new("params").long("params").default_value("default").help("MidgameParams"))
-                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL).help("Evaluator of the midgame search"))
-                .arg(Arg::new("solve-table").long("solve-table").default_value("table-220710")
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_EVAL).help("Evaluator of the midgame search"))
+                .arg(Arg::new("solve-table").long("solve-table").default_value(DEFAULT_EVAL)
                     .help("Evaluator for move ordering of the exact solve")),
         )
         .subcommand(Command::new("codingame").about("Codingame player"))

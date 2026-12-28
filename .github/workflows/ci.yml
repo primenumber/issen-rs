@@ -16,8 +16,10 @@ jobs:
       - name: Build Binary
         run: cargo build --release
 
-      - name: Download weight table
-        run: wget https://poyo.me/reversi/table220710.tar.gz && tar xf table220710.tar.gz
+      - name: Download evaluator weights
+        run: |
+          wget https://poyo.me/reversi/pattern-mlp-dev-261224.tar.gz && tar xf pattern-mlp-dev-261224.tar.gz
+          wget https://poyo.me/reversi/table220710.tar.gz && tar xf table220710.tar.gz
 
       - name: Run Test
         run: cargo test --release

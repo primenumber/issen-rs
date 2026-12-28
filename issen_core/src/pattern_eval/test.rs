@@ -2,8 +2,21 @@ extern crate test;
 use super::*;
 use crate::test_util::*;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::sync::Arc;
 use test::Bencher;
+
+// パターン評価のテーブル（table-220710）。既定の評価関数ではなくなったので、無ければ None
+// （これを使うテストとベンチは何もしない）。CI では両方をダウンロードする
+fn load_linear_table() -> Option<PathBuf> {
+    let path = workspace_path("table-220710");
+    if path.join("config.yaml").exists() {
+        Some(path)
+    } else {
+        eprintln!("table-220710 が無いので、パターン評価のテストを飛ばします");
+        None
+    }
+}
 
 fn load_stress_test_set() -> Vec<(Board, i8)> {
     let name = workspace_path("problem/stress_test_54_1k.b81r");
@@ -27,7 +40,10 @@ fn load_stress_test_set() -> Vec<(Board, i8)> {
 
 #[bench]
 fn bench_eval(b: &mut Bencher) {
-    let evaluator = Arc::new(PatternLinearEvaluator::load(&workspace_path("table-220710")).unwrap());
+    let Some(path) = load_linear_table() else {
+        return;
+    };
+    let evaluator = Arc::new(PatternLinearEvaluator::load(&path).unwrap());
     let dataset = load_stress_test_set();
 
     b.iter(|| {
@@ -116,7 +132,9 @@ fn eval_test_boards() -> Vec<Board> {
 
 #[test]
 fn test_eval_matches_reference() {
-    let path = workspace_path("table-220710");
+    let Some(path) = load_linear_table() else {
+        return;
+    };
     let folded = FoldedEvaluator::load(&path).unwrap();
     let evaluator = PatternLinearEvaluator::load(&path).unwrap();
     let boards = eval_test_boards();
@@ -138,7 +156,10 @@ fn test_eval_matches_reference() {
 // eval_children（親局面からの差分で計算）が、子局面を1つずつ評価した値と一致すること
 #[test]
 fn test_eval_children_matches_eval() {
-    let evaluator = PatternLinearEvaluator::load(&workspace_path("table-220710")).unwrap();
+    let Some(path) = load_linear_table() else {
+        return;
+    };
+    let evaluator = PatternLinearEvaluator::load(&path).unwrap();
     let mut checked = 0;
     for board in eval_test_boards() {
         let children: Vec<(Board, u64)> = board

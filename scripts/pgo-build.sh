@@ -7,8 +7,8 @@
 # できたバイナリは target/pgo/release/issen-rs（通常の target/release/issen-rs は変えない）。
 # 完全読みは 32 スレッドで約 4% 速くなる（docs/search-experiments.md）。
 #
-# 必要なもの: llvm-profdata（`rustup component add llvm-tools`）、./table-220710/。
-# ./pattern-mlp-dev-261224/ があれば、configs/pattern-mlp.toml でもプロファイルを取る。
+# 必要なもの: llvm-profdata（`rustup component add llvm-tools`）、./pattern-mlp-dev-261224/。
+# ./table-220710/ があれば、configs/pattern-linear.toml（以前のパターン評価）でもプロファイルを取る。
 # 環境変数 PGO_THREADS でプロファイルを取るときのスレッド数を変えられる（既定 8。
 # 計装つきのバイナリはスレッドが多いとカウンタの取り合いで極端に遅くなる）。
 set -euo pipefail
@@ -29,8 +29,8 @@ mkdir -p "$RAW"
 RUSTFLAGS="-C target-cpu=native -Cprofile-generate=$RAW" \
     cargo build --release --target-dir "$DIR/gen"
 "$DIR/gen/release/issen-rs" ffobench -f problem/empties25.obf -t "$THREADS" > /dev/null
-if [ -d pattern-mlp-dev-261224 ]; then
-    "$DIR/gen/release/issen-rs" ffobench -f problem/empties25.obf -t "$THREADS" -c configs/pattern-mlp.toml > /dev/null
+if [ -d table-220710 ]; then
+    "$DIR/gen/release/issen-rs" ffobench -f problem/empties25.obf -t "$THREADS" -c configs/pattern-linear.toml > /dev/null
 fi
 "$PROFDATA" merge -o "$DIR/merged.profdata" "$RAW"
 
