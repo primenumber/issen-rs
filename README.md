@@ -42,7 +42,7 @@ cargo run --release -- midgame-spsa -n 8000 -t 40                         # Tune
 
 ## Benchmark result
 
-- Date: 2024/03/29
+- Date: 2026/12/21
 - Hardware: AMD Ryzen 9 7950X3D, DDR5-3600 128GB
 - Environment: Windows11 WSL2(Linux 6.18.58.1-microsoft-standard-WSL2, Ubuntu 24.04.5 LTS)
 - Rust: 1.102.0-nightly
