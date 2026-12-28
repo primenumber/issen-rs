@@ -8,3 +8,4 @@ table/*
 /tools/pattern_mlp/runs/
 /tools/pattern_mlp/__pycache__/
 /pattern-mlp-*/
+/pattern-mlp-*.tar.gz

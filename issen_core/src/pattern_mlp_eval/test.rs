@@ -303,14 +303,11 @@ fn test_parity_and_pass() {
     check("parity", 24, [16, 16], 8, 2, vec![11; 8], true, true);
 }
 
-// 学習した重み（対称変換ごとのアキュムレータ）は、盤面の対称変換8通りで同じ値を返す。
-// 重みは git で管理していないので、無ければ何もしない
+// 学習した重み（対称変換ごとのアキュムレータ）は、盤面の対称変換8通りで同じ値を返す
 #[test]
 fn test_symmetry() {
-    let dir = crate::test_util::workspace_path(crate::setup::DEFAULT_MIDGAME_EVAL);
-    let Some(evaluator) = PatternMlpEvaluator::load(Path::new(&dir)) else {
-        return;
-    };
+    let dir = crate::test_util::workspace_path(crate::setup::DEFAULT_EVAL);
+    let evaluator = PatternMlpEvaluator::load(Path::new(&dir)).unwrap();
     let mut rng = SmallRng::seed_from_u64(8);
     for _ in 0..2000 {
         let board = random_board(&mut rng);

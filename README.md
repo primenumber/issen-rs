@@ -13,16 +13,12 @@ In environments where BMI2 is available but performs very poorly, you can specif
 
 ## Setup
 
-prepare evaluation table
+Prepare the weights of the evaluator (PatternMLP)
 
 ```Shell
-$ wget https://poyo.me/reversi/table220710.tar.gz
-$ tar xf table220710.tar.gz
+$ wget https://poyo.me/reversi/pattern-mlp-dev-261224.tar.gz
+$ tar xf pattern-mlp-dev-261224.tar.gz
 ```
-
-The endgame solver (`ffobench`) and the tests need only this table.
-The subcommands that play games or use the midgame search (`play`, `self-play`, `gen-record`, `midgame-match`, ...) use the PatternMLP evaluator in `pattern-mlp-dev-261224/` by default.
-Its weights are not in this repository. They can be trained and exported with `tools/pattern_mlp`. The subcommands that have the `--table` option also accept `--table table-220710`.
 
 ## Build and run
 
@@ -37,7 +33,7 @@ cargo fmt                                         # rustfmt.toml: max_width = 12
 cargo run --release -- ffobench                   # FFO endgame benchmark #1-79（problem/fforum-*.obf）
 cargo run --release -- ffobench -p 40-59          # Specify problem set(s)（1-19 / 20-39 / 40-59 / 60-79。Multiple sets can be specified）
 cargo run --release -- ffobench -c my.toml -t 32  # Specify configuration file (TOML) and number of threads
-cargo run --release -- ffobench -f problems.obf -b # Solve the problems of a file concurrently (faster in total; -c configs/pattern-mlp.toml orders moves with PatternMLP)
+cargo run --release -- ffobench -f problems.obf -b # Solve the problems of a file concurrently (faster in total)
 scripts/pgo-build.sh                               # Profile-guided build of the solver (target/pgo/release/issen-rs, about 4% faster; needs `rustup component add llvm-tools`)
 cargo run --release -- <subcommand> --help
 cargo run --release -- midgame-match -a default -b legacy -n 200 -t 100   # Midgame search A/B match (200 openings x 2 colors, 100ms/move)

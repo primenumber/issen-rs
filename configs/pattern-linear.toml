@@ -1,0 +1,13 @@
+# 手の並べ替えに以前のパターン評価（table-220710）を使う完全読みソルバーの設定。
+# `issen-rs ffobench -c configs/pattern-linear.toml` で読み込む（書かなかった項目はデフォルトの値）。
+# 既定の PatternMLP より評価1回は速いが、並べ替えが粗くてノード数が 3〜4 割多く、
+# 25石空きでも FFO #40-59 でも時間は長い（docs/search-experiments.md）。
+# テーブルは https://poyo.me/reversi/table220710.tar.gz
+
+eval_table = "table-220710"
+
+[search]
+# 評価値が粗い分、事前パスのマージンを広く取る
+selective_margins = [4, 8, 16]
+# 評価が安いので、窓から遠い局面でも並べ替えの手間を省かない（省くと、ノードが増える分だけ遅くなる）
+ordering_far = 127
