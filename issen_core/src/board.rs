@@ -414,6 +414,12 @@ impl Board {
     }
 
     pub fn stable_partial(&self) -> (u64, u64) {
+        self.stable_partial_select(true, true)
+    }
+
+    /// stable_partial と同じ。want_me・want_op が false の側は計算せずに 0 を返す
+    #[inline(always)]
+    pub fn stable_partial_select(&self, want_me: bool, want_op: bool) -> (u64, u64) {
         const MASK_TOP: u64 = 0x0000_0000_0000_00FF;
         const MASK_BOTTOM: u64 = 0xFF00_0000_0000_0000;
         const MASK_LEFT: u64 = 0x0101_0101_0101_0101;
@@ -463,9 +469,31 @@ impl Board {
         filled_a1h8 |= 0x0301_0000_0000_80C0;
         filled_a8h1 |= 0xC080_0000_0000_0103;
         res |= filled_v & filled_h & filled_a1h8 & filled_a8h1;
-        let res_me = res & self.player;
-        let res_op = res & self.opponent;
-        (res_me, res_op)
+        // 辺以外の石は、4つの方向それぞれで「その列が埋まっている」か「隣に同じ色の安定石がある」なら安定。
+        // 増えなくなるまで広げる
+        const CENTRAL: u64 = 0x007E_7E7E_7E7E_7E00;
+        let spread = |color: u64| {
+            let mut stable = res & color;
+            if stable == 0 {
+                return 0;
+            }
+            let candidates = color & CENTRAL;
+            loop {
+                let h = (stable >> 1) | (stable << 1) | filled_h;
+                let v = (stable >> 8) | (stable << 8) | filled_v;
+                let d9 = (stable >> 9) | (stable << 9) | filled_a1h8;
+                let d7 = (stable >> 7) | (stable << 7) | filled_a8h1;
+                let new_stable = stable | (h & v & d9 & d7 & candidates);
+                if new_stable == stable {
+                    return stable;
+                }
+                stable = new_stable;
+            }
+        };
+        (
+            if want_me { spread(self.player) } else { 0 },
+            if want_op { spread(self.opponent) } else { 0 },
+        )
     }
 
     pub fn from_base81(s: &str) -> Result<Board, BoardParseError> {

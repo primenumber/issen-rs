@@ -126,7 +126,7 @@ impl Default for SearchParams {
             eval_mobility_ordering_limit: 13,
             res_cache_limit: 13,
             local_res_cache_limit: 10,
-            stability_cut_limit: 8,
+            stability_cut_limit: 7,
             ffs_ordering_limit: 6,
             static_ordering_limit: 5,
             selective_margins: vec![4, 8, 16],
@@ -545,13 +545,37 @@ pub fn etc_cut<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, board: Board, beta: 
     None
 }
 
+/// 空きマス数ごとの、安定石によるカットを試す alpha の下限（Edax の NWS_STABILITY_THRESHOLD）。
+/// 相手の安定石による上界が alpha 以下になるには、相手の安定石がそれなりに多くなければならず、
+/// alpha が低いうちはまず起こらないので、安定石を計算しない
+const STABILITY_THRESHOLD: [i8; 65] = {
+    let mut t = [64i8; 65];
+    let head = [
+        99, 99, 99, 99, 6, 8, 10, 12, 14, 16, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 48, 50, 50,
+        52, 52, 54, 54, 56, 56, 58, 58, 60, 60, 62, 62,
+    ];
+    let mut i = 0;
+    while i < head.len() {
+        t[i] = head[i];
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 pub fn stability_cut(board: Board, (alpha, beta): (i8, i8)) -> CutType {
-    let (bits_me, bits_op) = board.stable_partial();
+    let threshold = STABILITY_THRESHOLD[popcnt(board.empty()) as usize];
+    let want_op = alpha >= threshold;
+    let want_me = beta <= -threshold;
+    if !want_op && !want_me {
+        return CutType::NoCut;
+    }
+    let (bits_me, bits_op) = board.stable_partial_select(want_me, want_op);
     let lower = 2 * popcnt(bits_me) - BOARD_SIZE as i8;
     let upper = (BOARD_SIZE as i8) - 2 * popcnt(bits_op);
-    if upper <= alpha {
+    if want_op && upper <= alpha {
         CutType::LessThanAlpha(upper)
-    } else if lower >= beta {
+    } else if want_me && lower >= beta {
         CutType::MoreThanBeta(lower)
     } else {
         CutType::NoCut
