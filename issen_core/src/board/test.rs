@@ -403,3 +403,201 @@ fn test_stable_partial_sound() {
     assert!(total_stable > 50000, "{}", total_stable);
     assert!(spread_stable > 5000, "{}", spread_stable);
 }
+
+// 図の局面の安定石が、図のとおりであること。
+// X・x は手番側の石、O・o は相手の石で、大文字が安定石、小文字が安定石と判定されない石。
+// 盤の対称な 8 通りと、手番を入れ替えた局面でも確かめる
+fn check_stable_partial(name: &str, rows: [&str; 8]) {
+    let mut board = Board {
+        player: 0,
+        opponent: 0,
+    };
+    let mut stable = Board {
+        player: 0,
+        opponent: 0,
+    };
+    for (i, c) in rows.concat().chars().enumerate() {
+        let bit = 1 << i;
+        match c {
+            'X' | 'x' => board.player |= bit,
+            'O' | 'o' => board.opponent |= bit,
+            '-' => (),
+            _ => panic!("{}: unexpected character {}", name, c),
+        }
+        match c {
+            'X' => stable.player |= bit,
+            'O' => stable.opponent |= bit,
+            _ => (),
+        }
+    }
+    for flip in [false, true] {
+        for rot in 0..4 {
+            let transform = |b: Board| {
+                let b = if flip { b.flip_diag() } else { b };
+                (0..rot).fold(b, |b, _| b.rot90())
+            };
+            let b = transform(board);
+            let expected = transform(stable);
+            let (me, op) = (expected.player, expected.opponent);
+            let swapped = Board {
+                player: b.opponent,
+                opponent: b.player,
+            };
+            assert_eq!(
+                b.stable_partial(),
+                (me, op),
+                "{} flip={} rot={}",
+                name,
+                flip,
+                rot
+            );
+            assert_eq!(
+                swapped.stable_partial(),
+                (op, me),
+                "{} swapped flip={} rot={}",
+                name,
+                flip,
+                rot
+            );
+        }
+    }
+}
+
+#[test]
+#[rustfmt::skip]
+fn test_stable_partial_corner_cases() {
+    check_stable_partial("石が無い", [
+        "--------", "--------", "--------", "--------",
+        "--------", "--------", "--------", "--------",
+    ]);
+    check_stable_partial("初期局面: 起点になる安定石が無い", [
+        "--------",
+        "--------",
+        "--------",
+        "---ox---",
+        "---xo---",
+        "--------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("隅だけ", [
+        "X------O",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "O------X",
+    ]);
+    check_stable_partial("辺の石は、隅からつながっていれば安定、隅が空いていれば安定でない", [
+        "XXX-----",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "-xxxxxx-",
+    ]);
+    check_stable_partial("埋まった辺は、隅が相手の石でも安定", [
+        "OXXXXXXO",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("B2 は 4 方向とも安定石に隣接している（斜めの 1 方向は C1 だけ）", [
+        "XXX-----",
+        "XX------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("B2 は 3 方向だけ（C1-A3 の斜めが空いている）", [
+        "XX------",
+        "Xx------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("隣の安定石の色が違えば、安定としない", [
+        "XXX-----",
+        "Xo------",
+        "X-------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("新しく安定になった石を起点に、何段も広がる", [
+        "XXXXXX--",
+        "XXXXX---",
+        "XXXX----",
+        "XXX-----",
+        "XX------",
+        "X-------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("途中が欠けると、そこから先へは広がらない", [
+        "XXXXXX--",
+        "X-xxx---",
+        "Xxxx----",
+        "Xxx-----",
+        "Xx------",
+        "X-------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("4 方向の列が埋まった石は、周りが相手の石でも安定", [
+        "O--o--o-",
+        "-o-o-o--",
+        "--ooo---",
+        "oooXoooo",
+        "--ooo---",
+        "-o-o-o--",
+        "o--o--o-",
+        "---o---O",
+    ]);
+    check_stable_partial("同じ形で、縦の列が 1 マス空いている", [
+        "O--o--o-",
+        "-o-o-o--",
+        "--ooo---",
+        "oooxoooo",
+        "--ooo---",
+        "-o-o-o--",
+        "o--o--o-",
+        "-------O",
+    ]);
+    check_stable_partial("埋まった列と、隣の安定石を組み合わせる（B2 の斜めだけ A3-C1 が埋まっている）", [
+        "XXo-----",
+        "XX------",
+        "o-------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+        "--------",
+    ]);
+    check_stable_partial("全部埋まっていれば、すべて安定", [
+        "XOXOXOXO",
+        "OXOXOXOX",
+        "XXOOXXOO",
+        "OOXXOOXX",
+        "XOOXXOOX",
+        "OXXOOXXO",
+        "XXXXOOOO",
+        "OOOOXXXX",
+    ]);
+}
