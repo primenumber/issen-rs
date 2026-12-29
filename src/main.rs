@@ -25,6 +25,7 @@ use crate::train::*;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use issen_core::board::*;
 use issen_core::eval::*;
+use issen_core::hand::Hand;
 use issen_core::search::*;
 use issen_core::setup::*;
 use reqwest::Client;
@@ -35,7 +36,7 @@ use std::path::Path;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn to_si(x: usize) -> String {
     if x == 0 {
@@ -67,65 +68,104 @@ fn to_si(x: usize) -> String {
 
 struct Stat {
     nodes: usize,
-    elapsed: f64,
     correct: bool,
 }
 
+fn print_ffo_row(index: usize, rem: u32, res: i8, desired: i8, best: Option<Hand>, nodes: usize, elapsed: Duration) {
+    let milli_seconds = elapsed.as_millis() + 1; // ceil up, avoid zero-division
+    let nodes_per_sec = (nodes * 1000) as u128 / milli_seconds;
+    println!(
+        "|{:2}|{:2}|{:+3}|{:+3}|{}|{:>5}|{:4}.{:03}s|{}M/s|",
+        index,
+        rem,
+        res,
+        desired,
+        best.map_or("XX".to_string(), |hand| format!("{}", hand)),
+        to_si(nodes),
+        elapsed.as_secs(),
+        elapsed.subsec_millis(),
+        nodes_per_sec / 1_000_000
+    );
+}
+
+// 戻り値は問題ごとの結果と、かかった時間（秒）。
+// batch なら、ファイルの問題をまとめて解く（solve_batch）。このとき表の時間は、ほかの問題と並行に解いた時間になる
 fn solve_ffo<Eval: Evaluator>(
     name: &str,
     index: &mut usize,
     solve_obj: &mut SolveObj<Eval>,
     workers: &[String],
     num_threads: Option<usize>,
-) -> Vec<Stat> {
+    batch: bool,
+) -> (Vec<Stat>, f64) {
     let file = File::open(name).unwrap();
     let reader = BufReader::new(file);
     let mut total_nodes = 0;
     println!("|No.|empties|result|answer|move|nodes|time|NPS|");
     println!("|---:|---:|---:|---:|---:|---:|:--:|---:|");
     let mut stats = Vec::new();
-    let global_start = Instant::now();
+    let mut problems = Vec::new();
     for line in reader.lines() {
         let line_str = line.unwrap();
         let desired: i8 = line_str[71..].split(';').next().unwrap().parse().unwrap();
         match BoardWithColor::from_str(&line_str) {
-            Ok(board) => {
-                let rem = board.empty().count_ones();
-                let start = Instant::now();
-                let (res, best, stat) = solve(
-                    solve_obj,
-                    workers,
-                    board.board,
-                    (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
-                    false,
-                    0,
-                    num_threads,
-                );
-                let end = start.elapsed();
-                let milli_seconds = end.as_millis() + 1; // ceil up, avoid zero-division
-                let nodes_per_sec = (stat.node_count * 1000) as u128 / milli_seconds;
-                println!(
-                    "|{:2}|{:2}|{:+3}|{:+3}|{}|{:>5}|{:4}.{:03}s|{}M/s|",
-                    index,
-                    rem,
-                    res,
-                    desired,
-                    best.map_or("XX".to_string(), |hand| format!("{}", hand)),
-                    to_si(stat.node_count),
-                    end.as_secs(),
-                    end.subsec_millis(),
-                    nodes_per_sec / 1_000_000
-                );
-                solve_obj.cache_generation += 1;
-                stats.push(Stat {
-                    nodes: stat.node_count,
-                    elapsed: end.as_secs_f64(),
-                    correct: res == desired,
-                });
-                *index += 1;
-                total_nodes += stat.node_count;
-            }
+            Ok(board) => problems.push((board.board, desired)),
             Err(_) => println!("Parse error"),
+        }
+    }
+    let global_start = Instant::now();
+    let mut elapsed_sum = 0.0;
+    if batch {
+        let boards: Vec<Board> = problems.iter().map(|&(board, _)| board).collect();
+        let results = solve_batch(solve_obj, &boards, num_threads);
+        for (&(board, desired), result) in problems.iter().zip(results) {
+            print_ffo_row(
+                *index,
+                board.empty().count_ones(),
+                result.score,
+                desired,
+                result.best,
+                result.stat.node_count,
+                result.elapsed,
+            );
+            stats.push(Stat {
+                nodes: result.stat.node_count,
+                correct: result.score == desired,
+            });
+            *index += 1;
+            total_nodes += result.stat.node_count;
+        }
+        elapsed_sum = global_start.elapsed().as_secs_f64();
+    } else {
+        for &(board, desired) in &problems {
+            let start = Instant::now();
+            let (res, best, stat) = solve(
+                solve_obj,
+                workers,
+                board,
+                (-(BOARD_SIZE as i8), BOARD_SIZE as i8),
+                false,
+                0,
+                num_threads,
+            );
+            let end = start.elapsed();
+            print_ffo_row(
+                *index,
+                board.empty().count_ones(),
+                res,
+                desired,
+                best,
+                stat.node_count,
+                end,
+            );
+            solve_obj.cache_generation += 1;
+            stats.push(Stat {
+                nodes: stat.node_count,
+                correct: res == desired,
+            });
+            elapsed_sum += end.as_secs_f64();
+            *index += 1;
+            total_nodes += stat.node_count;
         }
     }
     let micro_seconds = global_start.elapsed().as_micros();
@@ -135,19 +175,18 @@ fn solve_ffo<Eval: Evaluator>(
         micro_seconds, total_nodes, nps,
     );
 
-    stats
+    (stats, elapsed_sum)
 }
 
-fn report_stats(stats: &[Stat]) {
+// elapsed_sum: かかった時間の合計（秒）
+fn report_stats(stats: &[Stat], elapsed_sum: f64) {
     let mut wrongs = 0;
     let mut nodes_sum = 0;
-    let mut elapsed_sum = 0.0;
     for stat in stats {
         if !stat.correct {
             wrongs += 1;
         }
         nodes_sum += stat.nodes;
-        elapsed_sum += stat.elapsed;
     }
     let nodes_per_sec = (nodes_sum as f64 / elapsed_sum) as usize;
     println!(
@@ -204,28 +243,36 @@ fn ffo_benchmark(matches: &ArgMatches) {
     } else {
         problem_sets
     };
+    let batch = matches.get_flag("batch");
+    let mut elapsed_sum = 0.0;
     for file in &files {
         let mut index = 1;
-        stats.extend(solve_ffo(
+        let (file_stats, elapsed) = solve_ffo(
             file,
             &mut index,
             &mut solve_obj,
             &worker_urls,
             num_threads,
-        ));
+            batch,
+        );
+        stats.extend(file_stats);
+        elapsed_sum += elapsed;
     }
     for set in &problem_sets {
         // 番号は問題セット名の先頭の数字から始める（例: "40-59" なら 40）
         let mut index: usize = set.split('-').next().unwrap().parse().unwrap();
-        stats.extend(solve_ffo(
+        let (set_stats, elapsed) = solve_ffo(
             &format!("problem/fforum-{}.obf", set),
             &mut index,
             &mut solve_obj,
             &worker_urls,
             num_threads,
-        ));
+            batch,
+        );
+        stats.extend(set_stats);
+        elapsed_sum += elapsed;
     }
-    report_stats(&stats);
+    report_stats(&stats, elapsed_sum);
 }
 
 pub fn parse_board(matches: &ArgMatches) {
@@ -339,6 +386,13 @@ fn main() {
                         .long("file")
                         .help("Problem file in .obf format to solve (FFO sets are solved only when -p is given)")
                         .action(ArgAction::Append),
+                )
+                .arg(
+                    Arg::new("batch")
+                        .short('b')
+                        .long("batch")
+                        .help("Solve the problems of each file concurrently (faster in total; the time of each problem overlaps with the others)")
+                        .action(ArgAction::SetTrue),
                 ),
         )
         .subcommand(

@@ -62,9 +62,39 @@ struct SplitState {
     redo: u32,
     // 置き場から取り下げた。このあと手を戻してはいけない
     dead: bool,
+    // null window を上回った手を、窓を開いて探索し直しているスレッドがいる
+    pv_busy: bool,
+    // pv_busy のあいだに null window を上回った手。開いた窓の探索が終わってから、新しい alpha で配り直す
+    deferred: u32,
+    // ほかのスレッドが同じ局面を探索中だったので後回しにした手（remaining の部分集合）
+    busy: u32,
+    // 一度後回しにした手。次に取ったスレッドは、まだ探索中でもそのまま探索する
+    was_busy: u32,
 }
 
+// 1回のルート探索（ある局面の、事前パス1回か完全読み1回）の情報。
+// まとめ解き（ybwc_batch）では、手伝うスレッドがルートの違う分割点を渡り歩くので、
+// 手を取るたびに、その分割点のルートの設定に合わせる（enter_root）
+struct RootCtx {
+    // ルートごとに違う番号（1 から）
+    id: u64,
+    // このルートの探索が終わった。下を探索しているスレッドは打ち切る
+    finished: Arc<AtomicBool>,
+    selective: Option<i32>,
+    hint_generation: u32,
+    cache_generation: u32,
+    // 手伝ったスレッドが足し込む統計
+    node_count: AtomicU64,
+    st_cut_count: AtomicU64,
+}
+
+static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(1);
+
 struct SplitPoint {
+    // この分割点が属するルート。親をたどった先頭の分割点が root_keep で生かしているので、
+    // 分割点が生きているあいだは参照できる（分割点ごとに Arc を clone すると、全スレッドが同じ参照カウントに書き込む）
+    root: *const RootCtx,
+    _root_keep: Option<Arc<RootCtx>>,
     parent: Option<Arc<SplitPoint>>,
     moves: ArrayVec<(Hand, Board), MAX_NEXT_COUNT>,
     beta: i8,
@@ -86,15 +116,25 @@ struct SplitPoint {
     state: Mutex<SplitState>,
 }
 
+unsafe impl Send for SplitPoint {}
+unsafe impl Sync for SplitPoint {}
+
 impl SplitPoint {
+    fn root(&self) -> &RootCtx {
+        unsafe { &*self.root }
+    }
+
     // 次の手を取る。戻り値は手の添字と、その時点の alpha
     fn take_move(&self, shared: &Shared) -> Option<(usize, i8)> {
         let mut st = self.state.lock();
         if st.cut || st.remaining == 0 {
             return None;
         }
-        let index = st.remaining.trailing_zeros() as usize;
+        // ほかのスレッドが探索中の局面になる手は、ほかの手が無くなってから配る
+        let fresh = st.remaining & !st.busy;
+        let index = if fresh != 0 { fresh } else { st.remaining }.trailing_zeros() as usize;
         st.remaining &= !(1u32 << index);
+        st.busy &= !(1u32 << index);
         if st.remaining == 0 {
             self.exhausted.store(true, Ordering::Relaxed);
             self.uncount(shared, &mut st);
@@ -129,6 +169,20 @@ impl SplitPoint {
         true
     }
 
+    // アドレスが ancestor の分割点が、この分割点か、その親をたどった先にあるか
+    fn is_under_ptr(self: &Arc<Self>, ancestor: usize) -> bool {
+        let mut cur = self;
+        loop {
+            if Arc::as_ptr(cur) as usize == ancestor {
+                return true;
+            }
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+    }
+
     fn is_under(self: &Arc<Self>, ancestor: &Arc<SplitPoint>) -> bool {
         let mut cur = self;
         loop {
@@ -154,12 +208,17 @@ struct Slot {
 struct Shared {
     slots: Vec<CachePadded<Slot>>,
     // 寝ている（寝ようとしている）スレッドの番号と、その数の写し
-    parked: Mutex<Vec<usize>>,
+    // 寝ている（寝ようとしている）スレッドの (番号, 待っている分割点のアドレス。仕事が無いだけなら 0)
+    parked: Mutex<Vec<(usize, usize)>>,
     nparked: AtomicUsize,
-    finished: Arc<AtomicBool>,
+    // 全部の探索が終わった。手伝うスレッドはループを抜ける
+    finished: AtomicBool,
     // 分割点の公開と、持ち主を起こす出来事のたびに増える。待っているスレッドが見る
     epoch: AtomicUsize,
     threads: Vec<OnceLock<Thread>>,
+    // 探索中の局面の印（局面と窓のハッシュ。0 は空き）。同じ局面を同時に探索しないように、手を配るときに見る。
+    // 衝突したら上書きするだけなので、見落としはあるが、探索の結果には影響しない
+    searching: Box<[AtomicU64]>,
     split_all: bool,
     // 閉じている分割点を、開いているものが無いときに手伝う
     help_closed: bool,
@@ -167,25 +226,78 @@ struct Shared {
     all_wait: usize,
 }
 
+const SEARCHING_SIZE: usize = 1 << 13;
+
+// 64 ビットをよく混ぜる（MurmurHash3 の仕上げ）
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+// 探索中の局面の印。局面と窓（と選択的探索のマージン）から作る。違う局面が同じ値になると、
+// 探索していない手を後回しにしてしまうので、しっかり混ぜる（乗算と xor だけでは、
+// 石が数個違うだけの祖先の局面と衝突することがあった）
+fn searching_key(root: &RootCtx, board: Board, alpha: i8) -> u64 {
+    let window = (alpha as u8 as u64) | (root.selective.map_or(0, |margin| margin as u32 as u64 + 1) << 8);
+    mix64(board.player ^ mix64(board.opponent ^ mix64(window))) | 1
+}
+
 impl Shared {
+    fn is_searching(&self, root: &RootCtx, board: Board, alpha: i8) -> bool {
+        let key = searching_key(root, board, alpha);
+        self.searching[(key >> 40) as usize % SEARCHING_SIZE].load(Ordering::Relaxed) == key
+    }
+
+    fn begin_searching(&self, root: &RootCtx, board: Board, alpha: i8) -> u64 {
+        let key = searching_key(root, board, alpha);
+        self.searching[(key >> 40) as usize % SEARCHING_SIZE].store(key, Ordering::Relaxed);
+        key
+    }
+
+    fn end_searching(&self, key: u64) {
+        let _ = self.searching[(key >> 40) as usize % SEARCHING_SIZE].compare_exchange(
+            key,
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
     fn unpark(&self, id: usize) {
         if let Some(t) = self.threads[id].get() {
             t.unpark();
         }
     }
 
-    // 待っているスレッドに、状況が変わったことを知らせる
-    fn notify(&self) {
+    // 分割点 sp に配る手ができたことを、それを取れるスレッドに知らせる。
+    // 起こすのは、手の数までの、仕事が無いスレッドと、sp を下に持つ分割点で待っている持ち主だけ。
+    // 全員を起こすと、探索の木が細いとき（事前パス）に、起きたスレッドのほとんどが手を取れずにまた眠り、
+    // 起こす側もその数だけシステムコールを呼ぶ
+    fn notify(&self, sp: &Arc<SplitPoint>) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        if self.nparked.load(Ordering::SeqCst) > 0 {
-            let parked = {
-                let mut parked = self.parked.lock();
-                self.nparked.store(0, Ordering::SeqCst);
-                std::mem::take(&mut *parked)
-            };
-            for id in parked {
-                self.unpark(id);
+        if self.nparked.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut wake: ArrayVec<usize, MAX_NEXT_COUNT> = ArrayVec::new();
+        {
+            let mut parked = self.parked.lock();
+            // あとから寝たスレッドを先に起こす
+            let mut i = parked.len();
+            while i > 0 && wake.len() < sp.moves.len() {
+                i -= 1;
+                let (id, under) = parked[i];
+                if under == 0 || sp.is_under_ptr(under) {
+                    wake.push(id);
+                    parked.remove(i);
+                }
             }
+            self.nparked.store(parked.len(), Ordering::SeqCst);
+        }
+        for id in wake {
+            self.unpark(id);
         }
     }
 
@@ -201,7 +313,7 @@ impl Shared {
                 slot.avail.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.notify();
+        self.notify(sp);
     }
 
     fn unregister(&self, me: usize, sp: &Arc<SplitPoint>) {
@@ -228,6 +340,10 @@ impl Shared {
                 let splits = slot.splits.lock();
                 for sp in splits.iter() {
                     if sp.exhausted.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    // 終わったルートの分割点（下のスレッドが打ち切りに気づく前のもの）
+                    if under.is_none() && sp.root().finished.load(Ordering::Relaxed) {
                         continue;
                     }
                     // 閉じている分割点は、開いているものが無いときだけ手伝う
@@ -257,10 +373,10 @@ impl Shared {
 
     // epoch が変わる（分割点が公開される、手伝いが終わる、など）まで眠って待つ。
     // epoch は、呼び出し側が待つ条件を確かめる前に読んだ値。理由なく戻ることもある
-    fn wait(&self, me: usize, epoch: usize) {
+    fn wait(&self, me: usize, epoch: usize, under: Option<&Arc<SplitPoint>>) {
         {
             let mut parked = self.parked.lock();
-            parked.push(me);
+            parked.push((me, under.map_or(0, |u| Arc::as_ptr(u) as usize)));
             self.nparked.store(parked.len(), Ordering::SeqCst);
         }
         // notify は epoch を増やしてから nparked を見るので、ここで変わっていなければ必ず起こしてもらえる
@@ -268,7 +384,7 @@ impl Shared {
             thread::park();
         }
         let mut parked = self.parked.lock();
-        if let Some(i) = parked.iter().position(|&id| id == me) {
+        if let Some(i) = parked.iter().position(|&(id, _)| id == me) {
             parked.swap_remove(i);
             self.nparked.store(parked.len(), Ordering::SeqCst);
         }
@@ -280,10 +396,14 @@ impl Shared {
 pub static WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
 pub static WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
-struct YBWCContext<'a, Eval: Evaluator> {
+pub(crate) struct YBWCContext<'a, Eval: Evaluator> {
     solve_obj: &'a mut SolveObj<Eval>,
     shared: Arc<Shared>,
     id: usize,
+    // 自分がルートを探索しているなら、そのルート
+    root: Option<Arc<RootCtx>>,
+    // solve_obj の設定を合わせてあるルートの番号（まだ無ければ 0）
+    root_id: u64,
     stats: SolveStat,
     wait_nanos: u64,
     wait_count: u64,
@@ -291,7 +411,9 @@ struct YBWCContext<'a, Eval: Evaluator> {
 
 // 探索が終わったか、祖先の分割点でカットが見つかっていたら true
 fn aborted<Eval: Evaluator>(ctx: &YBWCContext<'_, Eval>, mut sp: Option<&Arc<SplitPoint>>) -> bool {
-    if ctx.shared.finished.load(Ordering::Relaxed) {
+    if let Some(stop) = &ctx.solve_obj.stop
+        && stop.load(Ordering::Relaxed)
+    {
         return true;
     }
     while let Some(s) = sp {
@@ -315,10 +437,50 @@ fn split_point_cut(arg: usize) -> bool {
     false
 }
 
+// 分割点 sp の手を探索する前に、スレッドの設定を sp のルートに合わせる
+fn enter_root<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &SplitPoint) {
+    let root = sp.root();
+    if ctx.root_id != root.id {
+        ctx.root_id = root.id;
+        ctx.solve_obj.stop = Some(root.finished.clone());
+        ctx.solve_obj.selective = root.selective;
+        ctx.solve_obj.hint_generation = root.hint_generation;
+        ctx.solve_obj.cache_generation = root.cache_generation;
+    }
+    ctx.solve_obj.stopped = false;
+}
+
+// 手伝ったスレッドの統計を、sp のルートに足し込む
+fn flush_stats<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &SplitPoint) {
+    let root = sp.root();
+    let stat = std::mem::replace(&mut ctx.stats, SolveStat::zero());
+    root.node_count
+        .fetch_add(stat.node_count as u64, Ordering::Relaxed);
+    if stat.st_cut_count != 0 {
+        root.st_cut_count
+            .fetch_add(stat.st_cut_count as u64, Ordering::Relaxed);
+    }
+}
+
 // 分割点から取った手を探索して、結果を分割点に反映する。打ち切られたら false
 fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoint>, index: usize, alpha: i8) -> bool {
     let (pos, next) = sp.moves[index];
     let beta = sp.beta;
+    if ctx.shared.is_searching(sp.root(), next, -alpha - 1) {
+        // 同じ局面を、ほかのスレッドが同じ窓で探索している（手順の前後で同じ局面になる場合など）。
+        // ほかに配る手があるなら、そちらを先にする。戻ってくるころには、置換表に結果が入っている
+        let mut st = sp.state.lock();
+        let bit = 1u32 << index;
+        if !st.cut && !st.dead && st.was_busy & bit == 0 && st.remaining & !st.busy != 0 {
+            st.running -= 1;
+            st.was_busy |= bit;
+            st.busy |= bit;
+            sp.requeue(&ctx.shared, &mut st, bit);
+            return true;
+        }
+    }
+    // このスレッドが、窓を開いた探索の番を取った
+    let mut pv = false;
     let result = (|| {
         let (cres, _) = ybwc_intro(
             ctx,
@@ -335,7 +497,42 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
             return Some((tmp, true));
         }
         if alpha < tmp && tmp < beta {
-            // ほかのスレッドが alpha を上げていたら、その値から探索し直す
+            // 窓を開いた探索（事前パスでは打ち切りが効かず、高くつく）は、分割点ごとに 1 本ずつ行う。
+            // 逐次探索なら、最善手を上回った手だけが 1 本ずつ探索し直される。同時に何本も上回ったときに
+            // 全部を開いた窓で探索すると、そのほとんどは、先の 1 本が上げた alpha に届かない手の探索になる
+            loop {
+                let cur = {
+                    let mut st = sp.state.lock();
+                    if st.cut {
+                        return Some((tmp, false));
+                    }
+                    if st.pv_busy {
+                        st.deferred |= 1 << index;
+                        return Some((tmp, true));
+                    }
+                    if st.alpha <= max(alpha, tmp - 1) || tmp > st.alpha {
+                        // tmp は下界。いまの alpha を上回っているので、開いた窓で値を求める
+                        st.pv_busy = true;
+                        pv = true;
+                        break;
+                    }
+                    st.alpha
+                };
+                // ほかのスレッドが alpha を tmp 以上に上げた。その alpha を上回るかを null window で確かめる
+                let (cres, _) = ybwc_intro(
+                    ctx,
+                    Some(sp),
+                    next,
+                    (-cur - 1, -cur),
+                    false,
+                    sp.depth + 1,
+                    NodeType::Cut,
+                )?;
+                tmp = -cres;
+                if tmp <= cur || tmp >= beta {
+                    return Some((tmp, false));
+                }
+            }
             let lower = max(tmp, sp.state.lock().alpha);
             if lower < beta {
                 let (cres, _) = ybwc_intro(
@@ -356,9 +553,19 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
     let wake_owner = {
         let mut st = sp.state.lock();
         st.running -= 1;
+        if pv {
+            // 待たせていた手を、新しい alpha で配り直す（このあと下で alpha を更新する）
+            st.pv_busy = false;
+        }
         if let Some((_, true)) = result {
-            // 長男がもう終わっていたら、すぐ配り直す
-            if sp.speculative.load(Ordering::Relaxed) {
+            if st.deferred & (1 << index) != 0 {
+                // 開いた窓の探索が終わるまで待つ。もう終わっていたら、すぐ配り直す
+                if !st.pv_busy {
+                    st.deferred &= !(1 << index);
+                    opened = sp.requeue(&ctx.shared, &mut st, 1 << index);
+                }
+            } else if sp.speculative.load(Ordering::Relaxed) {
+                // 長男がもう終わっていたら、すぐ配り直す
                 st.redo |= 1 << index;
             } else {
                 opened = sp.requeue(&ctx.shared, &mut st, 1 << index);
@@ -384,10 +591,14 @@ fn run_move<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &Arc<SplitPoin
                 }
             }
         }
+        if pv && !st.cut {
+            let deferred = std::mem::take(&mut st.deferred);
+            opened |= sp.requeue(&ctx.shared, &mut st, deferred);
+        }
         st.cut || (st.running == 0 && st.remaining == 0)
     };
     if opened {
-        ctx.shared.notify();
+        ctx.shared.notify(sp);
     }
     if wake_owner && sp.owner != ctx.id {
         ctx.shared.epoch.fetch_add(1, Ordering::SeqCst);
@@ -445,6 +656,16 @@ fn ybwc_body<Eval: Evaluator>(
         return Some((-child_res, Some(Hand::Pass)));
     }
     let owner = ctx.id;
+    let (root, root_keep) = match parent {
+        Some(parent) => (parent.root, None),
+        None => {
+            let root = ctx
+                .root
+                .as_ref()
+                .expect("root search without a root context");
+            (Arc::as_ptr(root), Some(root.clone()))
+        }
+    };
     let new_split = |moves: ArrayVec<(Hand, Board), MAX_NEXT_COUNT>,
                      start: usize,
                      alpha: i8,
@@ -454,6 +675,8 @@ fn ybwc_body<Eval: Evaluator>(
                      speculative: bool| {
         let len = moves.len();
         Arc::new(SplitPoint {
+            root,
+            _root_keep: root_keep.clone(),
             parent: parent.cloned(),
             moves,
             beta,
@@ -474,7 +697,11 @@ fn ybwc_body<Eval: Evaluator>(
                 counted: false,
                 done: 0,
                 redo: 0,
+                pv_busy: false,
+                deferred: 0,
                 dead: false,
+                busy: 0,
+                was_busy: 0,
             }),
         })
     };
@@ -547,7 +774,7 @@ fn ybwc_body<Eval: Evaluator>(
             }
         };
         if requeued {
-            ctx.shared.notify();
+            ctx.shared.notify(&sp);
         }
         if keep {
             split = Some(sp);
@@ -621,7 +848,7 @@ fn ybwc_body<Eval: Evaluator>(
         let idle_start = Instant::now();
         let work = ctx.shared.find_work(Some(&sp));
         if work.is_none() {
-            ctx.shared.wait(ctx.id, epoch);
+            ctx.shared.wait(ctx.id, epoch, Some(&sp));
             ctx.wait_count += 1;
         }
         ctx.wait_nanos += idle_start.elapsed().as_nanos() as u64;
@@ -638,6 +865,27 @@ fn ybwc_body<Eval: Evaluator>(
 }
 
 fn ybwc_intro<Eval: Evaluator>(
+    ctx: &mut YBWCContext<'_, Eval>,
+    parent: Option<&Arc<SplitPoint>>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+    node_type: NodeType,
+) -> Option<(i8, Option<Hand>)> {
+    // 探索しているあいだ、ほかのスレッドが同じ局面の手を後回しにできるよう、印をつける
+    let key = match parent.map(|parent| parent.root()).or(ctx.root.as_deref()) {
+        Some(root) => ctx.shared.begin_searching(root, board, alpha),
+        None => 0,
+    };
+    let res = ybwc_intro_impl(ctx, parent, board, (alpha, beta), passed, depth, node_type);
+    if key != 0 {
+        ctx.shared.end_searching(key);
+    }
+    res
+}
+
+fn ybwc_intro_impl<Eval: Evaluator>(
     ctx: &mut YBWCContext<'_, Eval>,
     parent: Option<&Arc<SplitPoint>>,
     board: Board,
@@ -715,11 +963,12 @@ fn helper_loop<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>) {
         let idle_start = Instant::now();
         let found = ctx.shared.find_work(None);
         if found.is_none() {
-            ctx.shared.wait(ctx.id, epoch);
+            ctx.shared.wait(ctx.id, epoch, None);
             ctx.wait_count += 1;
         }
         ctx.wait_nanos += idle_start.elapsed().as_nanos() as u64;
         if let Some((sp, index, alpha)) = found {
+            enter_root(ctx, &sp);
             let mut work = Some((index, alpha));
             while let Some((index, alpha)) = work {
                 if !run_move(ctx, &sp, index, alpha) {
@@ -727,8 +976,141 @@ fn helper_loop<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>) {
                 }
                 work = sp.take_move(&ctx.shared);
             }
+            flush_stats(ctx, &sp);
         }
     }
+}
+
+// ctx のスレッドがルートになって、1つの局面を探索する。
+// 事前パスかどうかなどの設定は、ctx.solve_obj のもの（selective、hint_generation、cache_generation）を使う
+fn search_root<Eval: Evaluator>(
+    ctx: &mut YBWCContext<'_, Eval>,
+    board: Board,
+    (alpha, beta): (i8, i8),
+    passed: bool,
+    depth: i8,
+) -> (i8, Option<Hand>, SolveStat) {
+    let root = Arc::new(RootCtx {
+        id: NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed),
+        finished: Arc::new(AtomicBool::new(false)),
+        selective: ctx.solve_obj.selective,
+        hint_generation: ctx.solve_obj.hint_generation,
+        cache_generation: ctx.solve_obj.cache_generation,
+        node_count: AtomicU64::new(0),
+        st_cut_count: AtomicU64::new(0),
+    });
+    let outer_stats = std::mem::replace(&mut ctx.stats, SolveStat::zero());
+    ctx.root_id = root.id;
+    // ルートを探索するスレッドは、自分が終わるまで finished を立てないので打ち切られない
+    ctx.solve_obj.stop = Some(root.finished.clone());
+    ctx.solve_obj.stopped = false;
+    ctx.root = Some(root.clone());
+    let node_type = if beta as i16 - alpha as i16 > 1 {
+        NodeType::Pv
+    } else {
+        NodeType::Cut
+    };
+    let res = ybwc_intro(ctx, None, board, (alpha, beta), passed, depth, node_type);
+    // このルートを手伝っているスレッドが、逐次探索の途中でも打ち切れるようにする
+    root.finished.store(true, Ordering::SeqCst);
+    ctx.root = None;
+    ctx.solve_obj.stop = None;
+    ctx.solve_obj.stopped = false;
+    let mut stat = std::mem::replace(&mut ctx.stats, outer_stats);
+    stat.node_count += root.node_count.load(Ordering::Relaxed) as usize;
+    stat.st_cut_count += root.st_cut_count.load(Ordering::Relaxed) as usize;
+    let (res, best) = res.unwrap_or((-(BOARD_SIZE as i8), None));
+    (res, best, stat)
+}
+
+impl<Eval: Evaluator> RootSearch<Eval> for YBWCContext<'_, Eval> {
+    fn solve_obj(&mut self) -> &mut SolveObj<Eval> {
+        self.solve_obj
+    }
+
+    fn search(
+        &mut self,
+        board: Board,
+        window: (i8, i8),
+        passed: bool,
+        depth: i8,
+        _exact: bool,
+    ) -> (i8, Option<Hand>, SolveStat) {
+        search_root(self, board, window, passed, depth)
+    }
+}
+
+fn new_shared<Eval: Evaluator>(solve_obj: &SolveObj<Eval>, num_threads: usize) -> Arc<Shared> {
+    Arc::new(Shared {
+        slots: (0..num_threads)
+            .map(|_| {
+                CachePadded::new(Slot {
+                    avail: AtomicUsize::new(0),
+                    splits: Mutex::new(Vec::new()),
+                })
+            })
+            .collect(),
+        parked: Mutex::new(Vec::new()),
+        nparked: AtomicUsize::new(0),
+        finished: AtomicBool::new(false),
+        epoch: AtomicUsize::new(0),
+        threads: (0..num_threads).map(|_| OnceLock::new()).collect(),
+        searching: (0..SEARCHING_SIZE).map(|_| AtomicU64::new(0)).collect(),
+        split_all: solve_obj.params.ybwc_split_all,
+        help_closed: solve_obj.params.ybwc_help_closed,
+        cut_wait: solve_obj.params.ybwc_cut_wait,
+        all_wait: solve_obj.params.ybwc_all_wait,
+    })
+}
+
+impl Shared {
+    // 全部の探索が終わったことを知らせて、寝ているスレッドを起こす
+    fn finish(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        for i in 0..self.threads.len() {
+            self.unpark(i);
+        }
+    }
+}
+
+// スレッド1本の仕事。body が自分の分の探索をして、そのあと全部の探索が終わるまでほかのスレッドを手伝う
+fn run_thread<Eval: Evaluator, R>(
+    shared: &Arc<Shared>,
+    id: usize,
+    solve_obj: &mut SolveObj<Eval>,
+    body: impl FnOnce(&mut YBWCContext<'_, Eval>) -> R,
+) -> (R, SolveStat) {
+    shared.threads[id].set(thread::current()).unwrap();
+    solve_obj.stopped = false;
+    let mut ctx = YBWCContext {
+        solve_obj,
+        shared: shared.clone(),
+        id,
+        root: None,
+        root_id: 0,
+        stats: SolveStat::zero(),
+        wait_nanos: 0,
+        wait_count: 0,
+    };
+    let res = body(&mut ctx);
+    // 手伝うあいだは solve_obj の設定をルートに合わせて書き換えるので、あとで戻す
+    let saved = (
+        ctx.solve_obj.selective,
+        ctx.solve_obj.hint_generation,
+        ctx.solve_obj.cache_generation,
+    );
+    helper_loop(&mut ctx);
+    (
+        ctx.solve_obj.selective,
+        ctx.solve_obj.hint_generation,
+        ctx.solve_obj.cache_generation,
+    ) = saved;
+    WAIT_NANOS.fetch_add(ctx.wait_nanos, Ordering::Relaxed);
+    WAIT_COUNT.fetch_add(ctx.wait_count, Ordering::Relaxed);
+    ctx.solve_obj.stop = None;
+    ctx.solve_obj.stopped = false;
+    (res, ctx.stats)
 }
 
 pub fn ybwc<Eval: Evaluator>(
@@ -740,79 +1122,65 @@ pub fn ybwc<Eval: Evaluator>(
     num_threads: Option<usize>,
 ) -> (i8, Option<Hand>, SolveStat) {
     let num_threads = num_threads.unwrap_or(num_cpus::get());
-    let shared = Arc::new(Shared {
-        slots: (0..num_threads)
-            .map(|_| {
-                CachePadded::new(Slot {
-                    avail: AtomicUsize::new(0),
-                    splits: Mutex::new(Vec::new()),
-                })
-            })
-            .collect(),
-        parked: Mutex::new(Vec::new()),
-        nparked: AtomicUsize::new(0),
-        finished: Arc::new(AtomicBool::new(false)),
-        epoch: AtomicUsize::new(0),
-        threads: (0..num_threads).map(|_| OnceLock::new()).collect(),
-        split_all: solve_obj.params.ybwc_split_all,
-        help_closed: solve_obj.params.ybwc_help_closed,
-        cut_wait: solve_obj.params.ybwc_cut_wait,
-        all_wait: solve_obj.params.ybwc_all_wait,
-    });
+    let shared = new_shared(solve_obj, num_threads);
     let results = solve_obj.run_workers(num_threads, |id, solve_obj| {
-        shared.threads[id].set(thread::current()).unwrap();
-        // 探索が終わったら、ほかのスレッドが逐次探索の途中でも打ち切れるようにする
-        // （ルートを探索するスレッド 0 は、自分が終わるまで finished を立てないので打ち切られない）
-        solve_obj.stop = Some(shared.finished.clone());
-        solve_obj.stopped = false;
-        let mut ctx = YBWCContext {
-            solve_obj,
-            shared: shared.clone(),
-            id,
-            stats: SolveStat::zero(),
-            wait_nanos: 0,
-            wait_count: 0,
-        };
-        let res = if id == 0 {
-            let node_type = if beta as i16 - alpha as i16 > 1 {
-                NodeType::Pv
-            } else {
-                NodeType::Cut
-            };
-            let res = ybwc_intro(
-                &mut ctx,
-                None,
-                board,
-                (alpha, beta),
-                passed,
-                depth,
-                node_type,
-            );
-            ctx.shared.finished.store(true, Ordering::SeqCst);
-            ctx.shared.epoch.fetch_add(1, Ordering::SeqCst);
-            for i in 0..ctx.shared.threads.len() {
-                ctx.shared.unpark(i);
+        run_thread(&shared, id, solve_obj, |ctx| {
+            if id != 0 {
+                return None;
             }
-            res
-        } else {
-            helper_loop(&mut ctx);
-            None
-        };
-        WAIT_NANOS.fetch_add(ctx.wait_nanos, Ordering::Relaxed);
-        WAIT_COUNT.fetch_add(ctx.wait_count, Ordering::Relaxed);
-        ctx.solve_obj.stop = None;
-        ctx.solve_obj.stopped = false;
-        (res, ctx.stats)
+            let res = search_root(ctx, board, (alpha, beta), passed, depth);
+            ctx.shared.finish();
+            Some(res)
+        })
     });
     let mut stat = SolveStat::zero();
     let mut res = -(BOARD_SIZE as i8);
     let mut best = None;
     for (tres, tstat) in results {
+        // 手伝ったスレッドが、ルートに足し込む前に打ち切られた分
         stat.merge(tstat);
-        if let Some((tscore, tbest)) = tres {
+        if let Some((tscore, tbest, root_stat)) = tres {
             res = tscore;
             best = tbest;
+            stat.merge(root_stat);
         }
     }
     (res, best, stat)
+}
+
+/// 仕事 num_jobs 個を、num_threads 本のスレッドでまとめて行う。job(番号, 探索器) は1つの局面を解く仕事で、
+/// 探索器（RootSearch）を通して探索する。各スレッドは、まだ誰も始めていない仕事があればそれを1本で行い、
+/// 無くなったら、ほかのスレッドの探索を手伝う。1つの局面を全スレッドで探索するより無駄な探索と待ち時間が少ないので、
+/// 局面がたくさんあるときは、1つずつ解くより速い。戻り値は仕事の番号順
+pub(crate) fn ybwc_batch<Eval: Evaluator, T: Send>(
+    solve_obj: &mut SolveObj<Eval>,
+    num_threads: Option<usize>,
+    num_jobs: usize,
+    job: impl Fn(usize, &mut YBWCContext<'_, Eval>) -> T + Sync,
+) -> Vec<T> {
+    if num_jobs == 0 {
+        return Vec::new();
+    }
+    let num_threads = num_threads.unwrap_or(num_cpus::get());
+    let shared = new_shared(solve_obj, num_threads);
+    let next_job = AtomicUsize::new(0);
+    let done_jobs = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<T>>> = (0..num_jobs).map(|_| Mutex::new(None)).collect();
+    solve_obj.run_workers(num_threads, |id, solve_obj| {
+        run_thread(&shared, id, solve_obj, |ctx| loop {
+            let index = next_job.fetch_add(1, Ordering::Relaxed);
+            if index >= num_jobs {
+                break;
+            }
+            let result = job(index, ctx);
+            *results[index].lock() = Some(result);
+            if done_jobs.fetch_add(1, Ordering::SeqCst) + 1 == num_jobs {
+                ctx.shared.finish();
+            }
+        })
+    });
+    results
+        .into_iter()
+        .map(|result| result.into_inner().unwrap())
+        .collect()
 }
