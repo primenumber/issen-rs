@@ -59,6 +59,7 @@ pub fn play(matches: &ArgMatches) -> Board {
                     params: MidgameParams::default(),
                     history: Default::default(),
                     reduce_shallow: false,
+                    parallel: None,
                 };
                 let (score, best, depth) = searcher.iterative_think(
                     board.board,
@@ -120,6 +121,7 @@ pub fn self_play(matches: &ArgMatches) -> Board {
                 params: MidgameParams::default(),
                 history: Default::default(),
                 reduce_shallow: false,
+                parallel: None,
             };
             let (score, best, depth, node_count) = think_parallel(
                 &searcher,
@@ -194,6 +196,7 @@ fn self_play_worker<Eval: Evaluator>(
                 params: MidgameParams::default(),
                 history: Default::default(),
                 reduce_shallow: false,
+                parallel: None,
             };
             let (_score, best, _depth) = searcher.iterative_think(
                 board.board,
@@ -389,6 +392,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
                 params: MidgameParams::default(),
                 history: Default::default(),
                 reduce_shallow: false,
+                parallel: None,
             };
             let (score, best, depth, node_count) = think_parallel(
                 &searcher,
