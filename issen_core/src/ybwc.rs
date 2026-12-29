@@ -1007,7 +1007,9 @@ fn search_root<Eval: Evaluator>(
     passed: bool,
     depth: i8,
 ) -> (i8, Option<Hand>, SolveStat) {
-    // 末端を評価値にする事前パスは、手伝うスレッドを等間隔に選んで限る
+    // 事前パスのうち、末端の局面を完全読みせずに評価値で済ませるものは、数スレッド分の仕事しか無い。
+    // そこで、探索に参加するスレッドを helper_stride 個に 1 個だけにして、
+    // およそ selective_eval_pass_threads 個に減らす
     let limit = ctx.solve_obj.params.selective_eval_pass_threads;
     let helper_stride = if ctx.solve_obj.eval_leaf && limit > 0 {
         (ctx.shared.slots.len() / limit).max(1)
