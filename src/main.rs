@@ -530,7 +530,7 @@ fn main() {
                     .help("Search threads"))
                 .arg(Arg::new("repeat").short('r').default_value("1").value_parser(value_parser!(usize))
                     .help("Number of runs"))
-                .arg(Arg::new("table").long("table").default_value(DEFAULT_MIDGAME_EVAL)),
+                .arg(Arg::new("table").long("table").default_value(DEFAULT_EVAL)),
         )
         .subcommand(
             Command::new("midgame-match")
