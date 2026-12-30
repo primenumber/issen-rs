@@ -320,6 +320,9 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         static_ordering_limit: 5,
         selective_margins: Vec::new(),
         selective_min_empties: 20,
+        selective_parallel_empties_limit: 15,
+        selective_eval_passes: 0,
+        selective_eval_pass_threads: 0,
         aspiration: false,
         pin_threads: false,
     };

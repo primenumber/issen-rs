@@ -83,6 +83,12 @@ struct RootCtx {
     selective: Option<i32>,
     hint_generation: u32,
     cache_generation: u32,
+    eval_leaf: bool,
+    // このルートを手伝ってよいのは、番号を helper_stride で割った余りが helper_phase のスレッドだけ
+    // （SearchParams::selective_eval_pass_threads。スレッドは番号順に CPU へ固定されるので、
+    // 等間隔に選べば別々のコアに散らばる）
+    helper_stride: usize,
+    helper_phase: usize,
     // 手伝ったスレッドが足し込む統計
     node_count: AtomicU64,
     st_cut_count: AtomicU64,
@@ -120,6 +126,11 @@ unsafe impl Send for SplitPoint {}
 unsafe impl Sync for SplitPoint {}
 
 impl SplitPoint {
+    fn may_help(&self, id: usize) -> bool {
+        let root = self.root();
+        id % root.helper_stride == root.helper_phase
+    }
+
     fn root(&self) -> &RootCtx {
         unsafe { &*self.root }
     }
@@ -289,7 +300,7 @@ impl Shared {
             while i > 0 && wake.len() < sp.moves.len() {
                 i -= 1;
                 let (id, under) = parked[i];
-                if under == 0 || sp.is_under_ptr(under) {
+                if (under == 0 && sp.may_help(id)) || (under != 0 && sp.is_under_ptr(under)) {
                     wake.push(id);
                     parked.remove(i);
                 }
@@ -327,7 +338,7 @@ impl Shared {
     }
 
     // 公開されている分割点から手を1つ取る。under を指定したら、その分割点の下にあるものに限る
-    fn find_work(&self, under: Option<&Arc<SplitPoint>>) -> Option<(Arc<SplitPoint>, usize, i8)> {
+    fn find_work(&self, me: usize, under: Option<&Arc<SplitPoint>>) -> Option<(Arc<SplitPoint>, usize, i8)> {
         // 手があるのに None を返すと、呼んだ側が眠ってしまうので、配る手のある分割点が無くなるまで探し直す
         loop {
             // ルートに近い分割点ほど部分木が大きく、やりとりが少なくて済む
@@ -342,8 +353,8 @@ impl Shared {
                     if sp.exhausted.load(Ordering::Relaxed) {
                         continue;
                     }
-                    // 終わったルートの分割点（下のスレッドが打ち切りに気づく前のもの）
-                    if under.is_none() && sp.root().finished.load(Ordering::Relaxed) {
+                    // 終わったルートの分割点（下のスレッドが打ち切りに気づく前のもの）と、手伝うスレッドを限ったルートのもの
+                    if under.is_none() && (sp.root().finished.load(Ordering::Relaxed) || !sp.may_help(me)) {
                         continue;
                     }
                     // 閉じている分割点は、開いているものが無いときだけ手伝う
@@ -445,6 +456,7 @@ fn enter_root<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>, sp: &SplitPoint)
         ctx.solve_obj.stop = Some(root.finished.clone());
         ctx.solve_obj.selective = root.selective;
         ctx.solve_obj.hint_generation = root.hint_generation;
+        ctx.solve_obj.eval_leaf = root.eval_leaf;
         ctx.solve_obj.cache_generation = root.cache_generation;
     }
     ctx.solve_obj.stopped = false;
@@ -846,7 +858,7 @@ fn ybwc_body<Eval: Evaluator>(
             break;
         }
         let idle_start = Instant::now();
-        let work = ctx.shared.find_work(Some(&sp));
+        let work = ctx.shared.find_work(ctx.id, Some(&sp));
         if work.is_none() {
             ctx.shared.wait(ctx.id, epoch, Some(&sp));
             ctx.wait_count += 1;
@@ -895,7 +907,12 @@ fn ybwc_intro_impl<Eval: Evaluator>(
     node_type: NodeType,
 ) -> Option<(i8, Option<Hand>)> {
     let rem = popcnt(board.empty());
-    if depth >= ctx.solve_obj.params.parallel_depth_limit || rem < ctx.solve_obj.params.parallel_empties_limit {
+    let limit = if ctx.solve_obj.selective.is_some() {
+        ctx.solve_obj.params.selective_parallel_empties_limit
+    } else {
+        ctx.solve_obj.params.parallel_empties_limit
+    };
+    if depth >= ctx.solve_obj.params.parallel_depth_limit || rem < limit {
         // 逐次探索の途中でも、祖先の分割点がカットされたら打ち切る。
         // parent はこの呼び出しのあいだ生きているので、アドレスで渡す
         ctx.solve_obj.abort_probe = parent.map(|parent| {
@@ -961,7 +978,7 @@ fn helper_loop<Eval: Evaluator>(ctx: &mut YBWCContext<'_, Eval>) {
     while !ctx.shared.finished.load(Ordering::SeqCst) {
         let epoch = ctx.shared.epoch.load(Ordering::SeqCst);
         let idle_start = Instant::now();
-        let found = ctx.shared.find_work(None);
+        let found = ctx.shared.find_work(ctx.id, None);
         if found.is_none() {
             ctx.shared.wait(ctx.id, epoch, None);
             ctx.wait_count += 1;
@@ -990,7 +1007,19 @@ fn search_root<Eval: Evaluator>(
     passed: bool,
     depth: i8,
 ) -> (i8, Option<Hand>, SolveStat) {
+    // 事前パスのうち、末端の局面を完全読みせずに評価値で済ませるものは、数スレッド分の仕事しか無い。
+    // そこで、探索に参加するスレッドを helper_stride 個に 1 個だけにして、
+    // およそ selective_eval_pass_threads 個に減らす
+    let limit = ctx.solve_obj.params.selective_eval_pass_threads;
+    let helper_stride = if ctx.solve_obj.eval_leaf && limit > 0 {
+        (ctx.shared.slots.len() / limit).max(1)
+    } else {
+        1
+    };
     let root = Arc::new(RootCtx {
+        eval_leaf: ctx.solve_obj.eval_leaf,
+        helper_stride,
+        helper_phase: ctx.id % helper_stride,
         id: NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed),
         finished: Arc::new(AtomicBool::new(false)),
         selective: ctx.solve_obj.selective,
@@ -1099,12 +1128,14 @@ fn run_thread<Eval: Evaluator, R>(
         ctx.solve_obj.selective,
         ctx.solve_obj.hint_generation,
         ctx.solve_obj.cache_generation,
+        ctx.solve_obj.eval_leaf,
     );
     helper_loop(&mut ctx);
     (
         ctx.solve_obj.selective,
         ctx.solve_obj.hint_generation,
         ctx.solve_obj.cache_generation,
+        ctx.solve_obj.eval_leaf,
     ) = saved;
     WAIT_NANOS.fetch_add(ctx.wait_nanos, Ordering::Relaxed);
     WAIT_COUNT.fetch_add(ctx.wait_count, Ordering::Relaxed);
