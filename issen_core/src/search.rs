@@ -95,7 +95,9 @@ pub struct SearchParams {
     /// 事前パスの結果は最善手だけを別の置換表（`SolveObj::hint_cache`）に残し、
     /// 後のパスと完全読みで最初に試す手に使う。事前パスは `parallel_algorithm` によらず YBWC で探索する。
     /// 小さいマージンのパスは安く、空きマスの多い局面の手を当てる。最後の大きいマージンのパスは
-    /// 完全読みの 1〜3 割のノードを使うが、浅いパスが PV の手を間違えた問題（FFO #57 など）で効く
+    /// 完全読みの 1〜3 割のノードを使うが、浅いパスが PV の手を間違えた問題（FFO #57 など）で効く。
+    /// 既定の [2, 5, 10] は PatternMLP に合わせた値。評価値が粗いパターン評価では [4, 8, 16] が良い
+    /// （`configs/pattern-linear.toml`）
     pub selective_margins: Vec<i8>,
     /// ルートの空きマスがこれ以上のときだけ事前パスを行う
     pub selective_min_empties: i8,
@@ -114,15 +116,15 @@ pub struct SearchParams {
     /// 全スレッドで手伝うと、起こす手間と SMT の相方の分だけ遅くなる（32 スレッドで、8 にすると 4 割短い）
     pub selective_eval_pass_threads: usize,
     /// 評価値が窓からこの石数以上離れた局面では、並べ替えの手間を省く。上に離れていれば最初の手で
-    /// たいていカットでき、下に離れていれば全部の手を探索するので順序が効かない。127 なら省かない（既定）。
+    /// たいていカットでき、下に離れていれば全部の手を探索するので順序が効かない。127 なら省かない。
     /// - 完全読みの、評価値探索で並べる局面（浅いほうから順に深くする）: ある深さの値が離れていたら、
     ///   それより深い探索をしない。窓に近い局面は、事前パスが探索して最善手を hint_cache に残していることが多い。
     ///   事前パスでは、深い探索の値を打ち切りの見積もりに使うので、この値によらず最後まで探索する
     /// - 逐次探索の、子局面の評価値と着手可能数で並べる局面（空きマス `eval_mobility_ordering_limit` 以上）:
     ///   親が求めたこの局面の評価値が離れていたら、着手可能数だけで並べる
     ///
-    /// 評価 1 回が重い PatternMLP では、6 にすると 25 石空きで 4〜8%、FFO #40-59 で約 11% 速い（ノードは 6〜20% 増える）。
-    /// パターン評価では、評価が安いので、ノードが増える分だけ遅くなる
+    /// 評価 1 回が重い PatternMLP では、6（既定）にすると 25 石空きで 4〜8%、FFO #40-59 で約 11% 速い（ノードは 6〜20% 増える）。
+    /// パターン評価では、評価が安いので、ノードが増える分だけ遅くなる（`configs/pattern-linear.toml` は 127）
     pub ordering_far: i8,
     /// 事前パスを行ったとき、完全読みのルートの窓を事前パスの値の周りに絞る（`aspiration_window`）。
     /// 外れたら、残りの側を探索し直す。事前パスが悪い手を最善手と同点に見積もって先頭に残しても、
@@ -154,12 +156,12 @@ impl Default for SearchParams {
             stability_cut_limit: 7,
             ffs_ordering_limit: 6,
             static_ordering_limit: 5,
-            selective_margins: vec![4, 8, 16],
+            selective_margins: vec![2, 5, 10],
             selective_min_empties: 24,
             selective_parallel_empties_limit: 14,
             selective_eval_passes: 1,
             selective_eval_pass_threads: 8,
-            ordering_far: 127,
+            ordering_far: 6,
             aspiration: true,
             pin_threads: true,
         }

@@ -45,7 +45,7 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         SolverConfig {
-            eval_table: PathBuf::from("table-220710"),
+            eval_table: PathBuf::from(DEFAULT_EVAL),
             ordering_eval_table: None,
             threads: None,
             res_cache: TableSize {
@@ -105,21 +105,16 @@ impl SolverConfig {
     }
 }
 
-/// 中盤探索（対局、棋譜や定石の生成、計測）に使う既定の評価関数（PatternMLP）のディレクトリ。
-/// 完全読みだけのときの既定は `SolverConfig::eval_table`（手の並べ替えには、軽いパターン評価で足りる）
-pub const DEFAULT_MIDGAME_EVAL: &str = "pattern-mlp-dev-261224";
+/// 既定の評価関数（PatternMLP）のディレクトリ。中盤探索にも、完全読みの手の並べ替えにも使う。
+/// 重みは https://poyo.me/reversi/pattern-mlp-dev-261224.tar.gz にある
+pub const DEFAULT_EVAL: &str = "pattern-mlp-dev-261224";
 
-/// 作業ディレクトリ直下の `DEFAULT_MIDGAME_EVAL` を読み込んで、中盤探索と完全読みの両方に使う `SolveObj` を作る
-pub fn setup_midgame() -> SolveObj<AnyEvaluator> {
-    setup_with_table(Path::new(DEFAULT_MIDGAME_EVAL))
-}
-
-/// 作業ディレクトリ直下の `table-220710` を読み込んで、デフォルトの設定で `SolveObj` を作る
+/// 作業ディレクトリ直下の `DEFAULT_EVAL` を読み込んで、デフォルトの設定で `SolveObj` を作る
 pub fn setup_default() -> SolveObj<AnyEvaluator> {
     setup_with_config(&SolverConfig::default())
 }
 
-/// 指定した評価テーブルのディレクトリを読み込んで、デフォルトの設定で `SolveObj` を作る
+/// 指定した評価関数のディレクトリを読み込んで、デフォルトの設定で `SolveObj` を作る
 pub fn setup_with_table(table_dir: &Path) -> SolveObj<AnyEvaluator> {
     setup_with_config(&SolverConfig {
         eval_table: table_dir.to_path_buf(),

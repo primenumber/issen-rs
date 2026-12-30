@@ -10,5 +10,5 @@ pub fn workspace_path(rel: &str) -> PathBuf {
 }
 
 pub fn setup_for_test() -> SolveObj<AnyEvaluator> {
-    setup_with_table(&workspace_path("table-220710"))
+    setup_with_table(&workspace_path(DEFAULT_EVAL))
 }
