@@ -123,7 +123,7 @@ fn simplified_abdada_body<Eval: Evaluator>(
             }
         };
     }
-    let (v, _) = move_ordering_impl(&mut ctx.solve_obj, board, None);
+    let (v, _) = move_ordering_impl(&mut ctx.solve_obj, board, None, (alpha, beta));
     if v.is_empty() {
         if passed {
             return Some((board.score(), Some(Hand::Pass)));

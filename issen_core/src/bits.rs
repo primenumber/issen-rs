@@ -8,6 +8,7 @@ pub trait BitManip {
 
 impl BitManip for u64 {
     #[cfg(all(target_feature = "bmi2", not(feature = "slow_pext")))]
+    #[inline]
     fn pext(&self, mask: u64) -> u64 {
         unsafe { _pext_u64(*self, mask) }
     }
@@ -34,6 +35,7 @@ impl BitManip for u64 {
     }
 
     #[cfg(target_feature = "bmi2")]
+    #[inline]
     fn pdep(&self, mask: u64) -> u64 {
         unsafe { _pdep_u64(*self, mask) }
     }

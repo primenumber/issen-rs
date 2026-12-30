@@ -323,6 +323,7 @@ pub fn codingame(_matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>
         selective_parallel_empties_limit: 15,
         selective_eval_passes: 0,
         selective_eval_pass_threads: 0,
+        ordering_far: 127,
         aspiration: false,
         pin_threads: false,
     };

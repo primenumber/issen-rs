@@ -161,7 +161,7 @@ fn bench_move_ordering(b: &mut Bencher) {
     b.iter(|| {
         let mut sum = 0;
         for &(board, _desired) in dataset.iter() {
-            let (nexts, _) = move_ordering_impl(&mut obj, board, None);
+            let (nexts, _) = move_ordering_impl(&mut obj, board, None, (-64, 64));
             sum += nexts.len();
         }
         sum

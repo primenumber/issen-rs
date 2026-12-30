@@ -112,6 +112,7 @@ impl LastCache {
         (bits.wrapping_mul(0x0002_0408_1020_4081) >> 56) & ((1 << width) - 1)
     }
 
+    #[inline(always)]
     fn solve_last_impl(&self, board: Board) -> (i8, usize) {
         unsafe {
             let pos = board.empty().trailing_zeros() as usize;
@@ -157,6 +158,7 @@ impl LastCache {
         }
     }
 
+    #[inline(always)]
     pub fn solve_last(&self, board: Board) -> (i8, usize) {
         self.solve_last_impl(board)
     }
